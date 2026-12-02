@@ -1,0 +1,457 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:ui';
+
+import 'package:data_repository/data_repository.dart';
+import 'package:flutter/widgets.dart';
+import 'package:flutter_background_service/flutter_background_service.dart';
+import 'package:hive/hive.dart';
+import 'package:localization_engine/localization_engine.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import 'job_notifications.dart';
+import 'shared_auth_store.dart';
+import 'worker_configuration.dart';
+import 'worker_session.dart';
+
+const _configKey = 'job_service_worker.configuration';
+
+/// The job this worker accepted and hasn't finished, as JSON. Written by the
+/// service, read by the app.
+const _activeJobKey = 'job_service_worker.activeJob';
+const _notificationId = 7311;
+
+// Messages between the app and the service isolate.
+const _evStop = 'job_service_worker.stop';
+const _evTokens = 'job_service_worker.tokens';
+
+/// App → service: read the saved configuration again and start a new session
+/// in place (the service is already running).
+const _evRestart = 'job_service_worker.restart';
+
+/// Service → app: a session is running with the configuration saved at
+/// [_configKey]. The reply to a start or a restart.
+const _evStarted = 'job_service_worker.started';
+
+/// App → service, answered with [_evPong]: is the service's Dart side alive?
+const _evPing = 'job_service_worker.ping';
+const _evPong = 'job_service_worker.pong';
+
+/// Service → app: a job offer (`service-alert-<userId>`), its raw payload.
+const _evServiceAlert = 'job_service_worker.serviceAlert';
+
+/// Service → app: the accepted job changed; `{job: {...}}` or `{job: null}`.
+const _evActiveJob = 'job_service_worker.activeJob';
+
+/// App → service: the app completed `{jobId}`; stop tracking for it.
+const _evJobDone = 'job_service_worker.jobDone';
+
+/// How long the service gets to report [_evStarted]. Its boot (engine,
+/// plugins, Hive, Data_Repository) takes about a second.
+const _startTimeout = Duration(seconds: 15);
+
+void _log(String message) => debugPrint('[JobServiceWorker] $message');
+
+/// What [JobServiceWorker.requestPermissions] got.
+class WorkerPermissions {
+  const WorkerPermissions({required this.backgroundLocation, required this.notifications});
+
+  /// "Allow all the time". Without it Android still lets the service locate
+  /// (it is started from the foreground), but some OEMs stop it sooner.
+  final bool backgroundLocation;
+
+  /// Android 13+. Without it the service runs, but its notification is
+  /// hidden (it only shows in the task manager).
+  final bool notifications;
+}
+
+/// The Porter worker's online mode.
+///
+/// While online it keeps Data_Repository's Porter socket connected as the
+/// signed-in worker, listening to `location-asked-<venue>` and
+/// `service-alert-<userId>`, and computes the worker's position with
+/// LocalizationEngine. When `location-asked-<venue>` carries
+/// `{"message": "Send location"}`, the latest position is posted to
+/// `update-locations-bulk`; job offers come out of [serviceAlerts]. All of
+/// it runs in an Android foreground service with a notification, so it
+/// continues with the app in the background or swiped away. Android only.
+///
+/// ```dart
+/// await Hive.initFlutter();
+/// await DataRepository.init(config, auth: await JobServiceWorker.authStore());
+/// await DataRepository.instance.auth.signIn(username: u, password: p);
+/// await JobServiceWorker.goOnline(venueName: 'DEPwd');
+/// await JobServiceWorker.goOffline();
+/// ```
+///
+/// Only one flutter_background_service configuration exists per app, so
+/// don't run localization_engine's LocalizationBackgroundService alongside.
+class JobServiceWorker {
+  JobServiceWorker._();
+
+  static SharedAuthStore? _authStore;
+  static StreamSubscription<Map<String, dynamic>?>? _tokensSub;
+
+  /// The token store to give `DataRepository.init` in the app. The service
+  /// shares it (see [SharedAuthStore]); with another store the service can't
+  /// see the user's sign-in.
+  static Future<SharedAuthStore> authStore() async {
+    final store = _authStore ??= await SharedAuthStore.open();
+    store.onSaved = (access, refresh) =>
+        FlutterBackgroundService().invoke(_evTokens, {'access': access, 'refresh': refresh});
+    // A refresh in the service hands the new pair over.
+    _tokensSub ??= FlutterBackgroundService().on(_evTokens).listen((data) {
+      store.adopt(data?['access'] as String?, data?['refresh'] as String?);
+    });
+    return store;
+  }
+
+  /// Whether the service is running, also when it was started before the
+  /// app was last opened.
+  static Future<bool> get isOnline => FlutterBackgroundService().isRunning();
+
+  /// Job offers heard by the service (`service-alert-<userId>`), as the
+  /// server sent them. Only while the app's isolate is alive; the service
+  /// hears them either way.
+  static Stream<Map<String, dynamic>> get serviceAlerts => FlutterBackgroundService()
+      .on(_evServiceAlert)
+      .where((data) => data != null)
+      .map((data) => Map<String, dynamic>.from(data!));
+
+  /// The job this worker accepted (from the job-offer notification) and
+  /// hasn't completed, as the server sent it (`_id`, `sourceId`,
+  /// `destinationId`, `venueName`, `jobType`, ...). Null when there is none.
+  /// Kept while offline too: the job stays assigned on the server.
+  static Future<Map<String, dynamic>?> get activeJob async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.reload();
+    final encoded = prefs.getString(_activeJobKey);
+    return encoded == null ? null : Map<String, dynamic>.from(jsonDecode(encoded) as Map);
+  }
+
+  /// Changes to [activeJob] made by the service while the app's isolate is
+  /// alive: the job after an accept, null after a cancel.
+  static Stream<Map<String, dynamic>?> get activeJobChanges => FlutterBackgroundService()
+      .on(_evActiveJob)
+      .map((data) => data?['job'] is Map ? Map<String, dynamic>.from(data!['job'] as Map) : null);
+
+  /// Marks [activeJob] delivered with Data_Repository's
+  /// `porter.worker.completeJob`, over REST from the app, so it works online
+  /// or offline. On success the service stops sending `send-tracking` and
+  /// [activeJob] is cleared.
+  static Future<PorterJobResult> completeJob() async {
+    final job = await activeJob;
+    final jobId = job?['_id'] ?? job?['id'];
+    if (jobId is! String) return const PorterJobResult.failure('No accepted job');
+    final result = await DataRepository.instance.porter.worker.completeJob(jobId, via: PorterChannel.http);
+    _log('complete job $jobId: ${result.success ? 'ok' : 'failed: ${result.message}'}');
+    if (result.success) {
+      await _saveActiveJob(null);
+      FlutterBackgroundService().invoke(_evJobDone, {'jobId': jobId});
+    }
+    return result;
+  }
+
+  /// Asks for everything the service needs, from the app's foreground: the
+  /// adapters for [mode] (location, Bluetooth, GPS and Bluetooth switched
+  /// on; throws `AdapterException` if any is refused), then background
+  /// location and notifications, which are optional.
+  static Future<WorkerPermissions> requestPermissions({
+    LocalizationMode mode = LocalizationMode.bothGPSandBLE,
+  }) async {
+    await prepareLocalizationAdapters(mode);
+
+    // Android 11+ only grants this on the settings page ("Allow all the
+    // time"); permission_handler opens it.
+    final background = await Permission.locationAlways.isGranted ||
+        await Permission.locationAlways.request().isGranted;
+
+    // Android 13+; earlier versions report it granted.
+    final notifications = await Permission.notification.isGranted ||
+        await Permission.notification.request().isGranted;
+    return WorkerPermissions(backgroundLocation: background, notifications: notifications);
+  }
+
+  /// Goes online for [venueName], replacing a session already running.
+  ///
+  /// Needs a ready DataRepository with a signed-in user, set up with
+  /// [authStore]. Asks for permissions first (see [requestPermissions]);
+  /// call from the foreground.
+  static Future<WorkerPermissions> goOnline({
+    required String venueName,
+    LocalizationMode mode = LocalizationMode.bothGPSandBLE,
+    String notificationTitle = 'You are online',
+  }) async {
+    if (!Platform.isAndroid) throw UnsupportedError('JobServiceWorker runs on Android only');
+    final venue = venueName.trim();
+    if (venue.isEmpty) throw ArgumentError.value(venueName, 'venueName', 'Must not be empty');
+    if (!DataRepository.isReady) {
+      throw StateError('DataRepository.init has not completed');
+    }
+    final repo = DataRepository.instance;
+    if (!repo.auth.isSignedIn) throw StateError('Sign in before going online');
+    if (_authStore == null) {
+      // The service reads its tokens from that store and would find none.
+      debugPrint('[JobServiceWorker] DataRepository was not given JobServiceWorker.authStore()');
+    }
+
+    final permissions = await requestPermissions(mode: mode);
+
+    final config = WorkerConfiguration(
+      dataConfig: repo.config,
+      venueName: venue,
+      mode: mode,
+      notificationTitle: notificationTitle,
+      beacons: mode == LocalizationMode.onlyGps ? null : await _beacons(repo, venue),
+    );
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_configKey, jsonEncode(config.toJson()));
+
+    try {
+      await _startOrRestart(config);
+    } catch (_) {
+      // A service whose isolate wakes up later must not go online while the
+      // app has reported failure: with nothing saved, it stops itself.
+      await prefs.remove(_configKey);
+      rethrow;
+    }
+    return permissions;
+  }
+
+  static Future<void> _startOrRestart(WorkerConfiguration config) async {
+    final venue = config.venueName;
+    final service = FlutterBackgroundService();
+    if (await service.isRunning()) {
+      // Restart the session inside the running service. Stopping it and
+      // starting a new one races: Android may hand back the old service,
+      // which never runs the start code again.
+      if (!await _isAlive(service)) throw _stuck();
+      _log('service running; restarting its session for $venue');
+      await _awaitStarted(service, () => service.invoke(_evRestart));
+      return;
+    }
+
+    final configured = await service.configure(
+      androidConfiguration: AndroidConfiguration(
+        onStart: jobServiceWorkerOnStart,
+        autoStart: false,
+        autoStartOnBoot: false,
+        isForegroundMode: true,
+        initialNotificationTitle: config.notificationTitle,
+        initialNotificationContent: 'Waiting for job requests; location is shared only when asked or on a job',
+        foregroundServiceNotificationId: _notificationId,
+        foregroundServiceTypes: const [
+          AndroidForegroundType.location,
+          AndroidForegroundType.connectedDevice,
+        ],
+      ),
+      // Required by the plugin's API; never used, the package is Android only.
+      iosConfiguration: IosConfiguration(autoStart: false),
+    );
+    if (!configured) throw StateError('Could not configure the worker service');
+    _log('starting service for $venue');
+    await _awaitStarted(service, () async {
+      if (!await service.startService()) throw StateError('Could not start the worker service');
+    });
+  }
+
+  /// Goes offline: stops the service and waits until Android has removed it.
+  ///
+  /// Throws if the service is still there after 10 s: its Dart side isn't
+  /// running, so it can't act on the request (see [goOnline]).
+  static Future<void> goOffline() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(_configKey);
+    final service = FlutterBackgroundService();
+    if (!await service.isRunning()) return;
+    _log('stopping service');
+    service.invoke(_evStop);
+    final deadline = DateTime.now().add(const Duration(seconds: 10));
+    while (await service.isRunning()) {
+      if (DateTime.now().isAfter(deadline)) throw _stuck();
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+    }
+    _log('service stopped');
+  }
+
+  /// Runs [trigger] and waits for the service to report a running session.
+  static Future<void> _awaitStarted(FlutterBackgroundService service, FutureOr<void> Function() trigger) async {
+    // Subscribed before the trigger, so a fast reply isn't missed.
+    final started = service.on(_evStarted).first.timeout(_startTimeout, onTimeout: () => throw _stuck());
+    await trigger();
+    await started;
+    _log('service reports its session running');
+  }
+
+  /// Whether the service's Dart side answers.
+  static Future<bool> _isAlive(FlutterBackgroundService service) async {
+    final pong = service.on(_evPong).first;
+    service.invoke(_evPing);
+    try {
+      await pong.timeout(const Duration(seconds: 3));
+      return true;
+    } on TimeoutException {
+      return false;
+    }
+  }
+
+  /// The service exists but its Dart side never ran: seen when the app was
+  /// started from a debugger, whose isolate pause can hold the service's
+  /// isolate. Only killing the process clears it.
+  static StateError _stuck() => StateError(
+      'The location service started but is not running. Close the app '
+      '(swipe it away or force-stop it) and go online again.');
+
+  /// The venue's beacons, cache-first, as the backend sent them.
+  static Future<List<Map<String, dynamic>>> _beacons(DataRepository repo, String venue) async {
+    final cached = repo.venue.cached(VenueData.venueBeacons, venue);
+    final list = cached is List && cached.isNotEmpty
+        ? cached
+        : await repo.venue.fetch(VenueData.venueBeacons, venue);
+    if (list is! List || list.isEmpty) {
+      throw StateError('No beacons for $venue; use LocalizationMode.onlyGps or check the venue name');
+    }
+    return [for (final b in list) Map<String, dynamic>.from(b as Map)];
+  }
+}
+
+// ---------------------------------------------------------------------------
+// The service isolate (Android).
+
+WorkerSession? _session;
+JobNotifications? _notifications;
+ServiceInstance? _service;
+
+Future<void> _saveActiveJob(Map<String, dynamic>? job) async {
+  final prefs = await SharedPreferences.getInstance();
+  if (job == null) {
+    await prefs.remove(_activeJobKey);
+  } else {
+    await prefs.setString(_activeJobKey, jsonEncode(job));
+  }
+}
+
+/// Saves the accepted job (or clears it) and tells the app.
+Future<void> _setActiveJob(Map<String, dynamic>? job) async {
+  await _saveActiveJob(job);
+  _service?.invoke(_evActiveJob, {'job': job});
+}
+
+@pragma('vm:entry-point')
+Future<void> jobServiceWorkerOnStart(ServiceInstance service) async {
+  WidgetsFlutterBinding.ensureInitialized();
+  DartPluginRegistrant.ensureInitialized();
+  _log('service isolate started');
+  _service = service;
+
+  // Answer pings and stop requests before anything slow, so the app can
+  // always tell this isolate is alive.
+  service.on(_evPing).listen((_) => service.invoke(_evPong));
+  service.on(_evStop).listen((_) async {
+    _log('stop requested');
+    await _session?.stop();
+    _session = null;
+    await _notifications?.close();
+    _notifications = null;
+    await service.stopSelf();
+  });
+
+  // Hive in a directory of its own: the app's isolate has the default one's
+  // boxes open, and a box must not be open in two isolates.
+  final dir = await getApplicationSupportDirectory();
+  Hive.init('${dir.path}/job_service_worker');
+
+  final config = await _readConfig();
+  if (config == null) {
+    // Stopped, or restarted by Android after a stop.
+    _log('no configuration saved; stopping');
+    await service.stopSelf();
+    return;
+  }
+
+  final store = await SharedAuthStore.open();
+  store.onSaved = (access, refresh) => service.invoke(_evTokens, {'access': access, 'refresh': refresh});
+  service.on(_evTokens).listen((data) => store.adopt(data?['access'] as String?, data?['refresh'] as String?));
+
+  await DataRepository.init(config.dataConfig, auth: store);
+  try {
+    _notifications = await JobNotifications.open(_answerJob);
+  } catch (e) {
+    _log('job notifications unavailable: $e');
+  }
+  _log('data repository ready (${config.dataConfig.baseUrl}), signed in: ${DataRepository.instance.auth.isSignedIn}');
+
+  service.on(_evJobDone).listen((data) {
+    final jobId = data?['jobId'];
+    if (jobId is! String) return;
+    _session?.endJob(jobId);
+    unawaited(_notifications?.showResult(jobId, 'Job delivered', 'Job $jobId is complete.'));
+  });
+
+  service.on(_evRestart).listen((_) async {
+    final next = await _readConfig();
+    if (next == null) return;
+    // The server or key can change with the configuration.
+    DataRepository.instance.configure(next.dataConfig);
+    await _startSession(service, next);
+  });
+
+  await _startSession(service, config);
+}
+
+Future<WorkerConfiguration?> _readConfig() async {
+  final prefs = await SharedPreferences.getInstance();
+  await prefs.reload();
+  final encoded = prefs.getString(_configKey);
+  if (encoded == null) return null;
+  return WorkerConfiguration.fromJson(Map<String, dynamic>.from(jsonDecode(encoded) as Map));
+}
+
+/// Replaces the running session with one for [config] and tells the app.
+Future<void> _startSession(ServiceInstance service, WorkerConfiguration config) async {
+  await _session?.stop();
+  final session = _session = WorkerSession(
+    config,
+    onServiceAlert: (alert) {
+      service.invoke(_evServiceAlert, alert);
+      unawaited(_notifications?.showOffer(alert));
+    },
+    onJobCanceled: (jobId) async {
+      unawaited(_notifications?.showResult(jobId, 'Job canceled', 'The requester canceled job $jobId.'));
+      final active = await JobServiceWorker.activeJob;
+      if (active?['_id'] == jobId) await _setActiveJob(null);
+    },
+  );
+  final active = await JobServiceWorker.activeJob;
+  final activeId = active?['_id'];
+  if (activeId is String) session.resumeJob(activeId);
+  // Reported before the socket and engine finish starting: those wait on
+  // the network and the radios, and the session retries on its own.
+  service.invoke(_evStarted, {'venueName': config.venueName});
+  _log('session starting for ${config.venueName} (${config.mode.name})');
+  try {
+    await session.start();
+  } catch (e, st) {
+    _log('session failed to start: $e\n$st');
+  }
+}
+
+/// A tap on Accept / Reject in a job-offer notification.
+Future<void> _answerJob(String jobId, JobAnswer answer) async {
+  final session = _session;
+  if (session == null) return;
+  final result = await session.answerJob(jobId, answer);
+  if (answer == JobAnswer.accept && result.success) {
+    await _setActiveJob({'_id': jobId, ...?result.job?.raw});
+  }
+  final verb = answer == JobAnswer.accept ? 'accepted' : 'rejected';
+  await _notifications?.showResult(
+    jobId,
+    result.success ? 'Job $verb' : 'Could not ${answer.name} the job',
+    result.success
+        ? (answer == JobAnswer.accept ? 'Sharing your live location with the requester.' : 'Job $jobId $verb.')
+        : (result.message ?? 'Job $jobId'),
+  );
+}

@@ -1,0 +1,5 @@
+# Local localization_engine until its reportTracking switch is pushed to
+# the bridge branch. Delete this file after that.
+dependency_overrides:
+  localization_engine:
+    path: ../../localization_engine

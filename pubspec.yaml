@@ -1,0 +1,40 @@
+name: job_service_worker
+description: "Porter worker service: keeps the job socket connected and streams the worker's live location, in the foreground or background."
+version: 0.0.1
+publish_to: none
+
+environment:
+  sdk: ^3.12.2
+  flutter: ">=1.17.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+  # Porter socket (`location-asked-<venue>`, `send-tracking`) and sign-in.
+  # Same ref as localization_engine, or pub can't resolve them together.
+  data_repository:
+    git:
+      url: https://github.com/iisthehimanshu/Data_Repository.git
+      ref: main
+
+  # `bridge` has the background-isolate support (beacons passed in,
+  # skipAdapterSetup, stopAt) that `main` doesn't have yet.
+  localization_engine:
+    git:
+      url: https://github.com/iisthehimanshu/localization_engine.git
+      ref: bridge
+
+  flutter_background_service: ^5.1.0
+  shared_preferences: ^2.2.2
+  hive: ^2.2.3
+  hive_flutter: ^1.1.0
+  path_provider: ^2.1.2
+  flutter_local_notifications: ^21.0.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
