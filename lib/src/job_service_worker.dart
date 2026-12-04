@@ -14,6 +14,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'job_notifications.dart';
 import 'shared_auth_store.dart';
 import 'worker_configuration.dart';
+import 'worker_location.dart';
 import 'worker_session.dart';
 
 const _configKey = 'job_service_worker.configuration';
@@ -47,6 +48,9 @@ const _evActiveJob = 'job_service_worker.activeJob';
 
 /// App → service: the app completed `{jobId}`; stop tracking for it.
 const _evJobDone = 'job_service_worker.jobDone';
+
+/// Service → app: the worker's position, a [WorkerLocation] as JSON.
+const _evLocation = 'job_service_worker.location';
 
 /// How long the service gets to report [_evStarted]. Its boot (engine,
 /// plugins, Hive, Data_Repository) takes about a second.
@@ -130,6 +134,14 @@ class JobServiceWorker {
     final encoded = prefs.getString(_activeJobKey);
     return encoded == null ? null : Map<String, dynamic>.from(jsonDecode(encoded) as Map);
   }
+
+  /// The worker's positions while the service is scanning: continuously
+  /// while a job is accepted, otherwise only while answering a "Send
+  /// location". About one a second; only while the app's isolate is alive.
+  static Stream<WorkerLocation> get locations => FlutterBackgroundService()
+      .on(_evLocation)
+      .where((data) => data != null)
+      .map((data) => WorkerLocation.fromJson(Map<String, dynamic>.from(data!)));
 
   /// Changes to [activeJob] made by the service while the app's isolate is
   /// alive: the job after an accept, null after a cancel.
@@ -417,6 +429,10 @@ Future<void> _startSession(ServiceInstance service, WorkerConfiguration config) 
     onServiceAlert: (alert) {
       service.invoke(_evServiceAlert, alert);
       unawaited(_notifications?.showOffer(alert));
+    },
+    onLocation: (location) {
+      final position = WorkerLocation.fromEngine(location);
+      if (position != null) service.invoke(_evLocation, position.toJson());
     },
     onJobCanceled: (jobId) async {
       unawaited(_notifications?.showResult(jobId, 'Job canceled', 'The requester canceled job $jobId.'));

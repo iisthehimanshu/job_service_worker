@@ -24,7 +24,7 @@ import 'worker_configuration.dart';
 /// Runs in the foreground-service isolate (see `jobServiceWorkerOnStart`).
 /// `DataRepository.init` must have completed there, with a signed-in user.
 class WorkerSession {
-  WorkerSession(this.config, {this.onServiceAlert, this.onJobCanceled});
+  WorkerSession(this.config, {this.onServiceAlert, this.onJobCanceled, this.onLocation});
 
   final WorkerConfiguration config;
 
@@ -33,6 +33,10 @@ class WorkerSession {
 
   /// Called with the id of a job the requester canceled.
   final void Function(String jobId)? onJobCanceled;
+
+  /// Called with every engine location that has a beacon or GPS fix, while
+  /// scanning runs (for a job or a "Send location").
+  final void Function(Map<String, dynamic> location)? onLocation;
 
   /// The message `location-asked-<venue>` carries when a position is wanted.
   static const sendLocationMessage = 'Send location';
@@ -179,6 +183,7 @@ class WorkerSession {
     }
     if (_latest == null) _log('first fix (${_kind(payload)})');
     _latest = payload;
+    onLocation?.call(location);
     if (_activeJobId != null) _track(payload);
     if (_asking) _offerAskedFix(payload);
   }

@@ -110,7 +110,7 @@ class _WorkerPageState extends State<WorkerPage> with WidgetsBindingObserver {
   }
 
   Future<void> _signIn() => _run(() async {
-        final r = await _auth.signIn(username: _username.text.trim(), password: _password.text);
+        final r = await _auth.signIn(username: _username.text.trim(), password: _password.text, appId: "com.iwayplus.navigation");
         _message = r.success ? null : (r.message ?? 'Sign-in failed');
         _password.clear();
       });
@@ -150,17 +150,44 @@ class _WorkerPageState extends State<WorkerPage> with WidgetsBindingObserver {
     final user = _auth.currentUser;
     return Scaffold(
       appBar: AppBar(title: const Text('Job Worker')),
-      body: ListView(
-        padding: const EdgeInsets.all(16),
+      body: Column(
         children: [
-          if (user == null) ..._signInForm() else ..._workerControls(user),
-          if (_message != null)
-            Padding(
-              padding: const EdgeInsets.only(top: 12),
-              child: Text(_message!, style: TextStyle(color: Theme.of(context).colorScheme.error)),
+          Expanded(
+            child: ListView(
+              padding: const EdgeInsets.all(16),
+              children: [
+                if (user == null) ..._signInForm() else ..._workerControls(user),
+                if (_message != null)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 12),
+                    child: Text(_message!, style: TextStyle(color: Theme.of(context).colorScheme.error)),
+                  ),
+                if (_busy) const Padding(padding: EdgeInsets.only(top: 12), child: LinearProgressIndicator()),
+              ],
             ),
-          if (_busy) const Padding(padding: EdgeInsets.only(top: 12), child: LinearProgressIndicator()),
+          ),
+          if (user != null && _activeJob != null) _jobMap(),
         ],
+      ),
+    );
+  }
+
+  /// The accepted job's map, with the worker's live position, docked at the
+  /// bottom of the screen.
+  Widget _jobMap() {
+    final venue = _activeJob!['venueName'] as String? ?? _venue.text;
+    return SafeArea(
+      top: false,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(12),
+          child: SizedBox(
+            height: 220,
+            // A new job, or a job in another venue, gets a new map.
+            child: ActiveJobMap(key: ValueKey('${_activeJob!['_id']}/$venue'), venueName: venue),
+          ),
+        ),
       ),
     );
   }
