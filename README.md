@@ -33,12 +33,82 @@ All of this runs in an Android foreground service (type
 the app in the background or swiped away. **Android only**: `goOnline` throws
 `UnsupportedError` elsewhere.
 
-## Use
+## Quick start
+
+Three steps; the whole worker app (sign-in, going online with the phone's
+ready checks, job offers, the accepted job on the map, delivered) comes as
+one widget.
+
+**1. Depend on it** (`pubspec.yaml`):
+
+```yaml
+dependencies:
+  job_service_worker:
+    git:
+      url: https://github.com/iisthehimanshu/job_service_worker.git
+```
+
+**2. Enable desugaring** in `android/app/build.gradle.kts`
+(flutter_local_notifications needs it; a library can't turn it on for the app):
+
+```kotlin
+android { compileOptions { isCoreLibraryDesugaringEnabled = true } }
+dependencies { coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4") }
+```
+
+**3. Show it** (`lib/main.dart`):
 
 ```dart
-await Hive.initFlutter();
-// The service shares the tokens through this store; see "Tokens" below.
-await DataRepository.init(config, auth: await JobServiceWorker.authStore());
+import 'package:flutter/material.dart';
+import 'package:job_service_worker/job_service_worker.dart';
+
+Future<void> main() async {
+  await JobServiceWorker.init(const DataConfig(baseUrl: 'https://maps.iwayplus.in', apiKey: '<key>'));
+  runApp(const MaterialApp(home: JobWorkerScreen(venueName: 'DEPwd')));
+}
+```
+
+No manifest changes: the package's own manifest brings the permissions and
+the notification action receiver, and localization_engine's brings the
+foreground service.
+
+### Options
+
+`JobWorkerScreen`:
+
+| Parameter | Default | |
+|---|---|---|
+| `venueName` | null | Fixed venue. Null: home asks for it |
+| `defaultVenueName` | null | Prefill for that field (then the worker's last venue) |
+| `mode` | null | Fixed `LocalizationMode`. Null: home offers all three |
+| `appId` | `'cms'` | Sent with the built-in sign-in |
+| `title` | `'Worker'` | Name in the home header |
+| `signedOutBuilder` | null | Your own sign-in screen. Null: `WorkerSignInView` |
+| `onSignedOut` | null | Called after Sign out from the menu |
+| `showPreview` | debug builds | "Preview job screens" in the menu, with a made-up job |
+
+It uses its own theme (`workerTheme()`), whatever the app's is.
+
+An app that already sets up `DataRepository` itself must pass
+`auth: await JobServiceWorker.authStore()`; `init` then leaves it alone.
+
+### Building your own screens
+
+The pieces `JobWorkerScreen` is made of are exported too:
+
+- Screens: `JobOfferView`, `ActiveJobView`, `JobDeliveredView`,
+  `WorkerSignInView`, `JobScreensPreview`.
+- Parts: `ActiveJobMap` (map, pins, floor column, recenter),
+  `WorkerStatusCard`, `ReadyChecksList`, `PlaceLine`, `SlideToConfirm`,
+  `WorkerButton`, `PlaceBadge`, `MapChip`, `WorkerColors`, `workerTheme()`.
+- Data: `WorkerReadiness` (`check` / `fix`), `JobPlace` (`resolve`, `all`),
+  and the `JobServiceWorker` API below.
+
+## Using the API directly
+
+```dart
+// Hive, and DataRepository with the token store the service shares.
+await JobServiceWorker.init(config);
 await DataRepository.instance.auth.signIn(username: u, password: p);
 
 final granted = await JobServiceWorker.goOnline(venueName: 'DEPwd');
@@ -73,39 +143,17 @@ SharedPreferences and tells the other isolate about every refresh. Pass
 
 ## Host setup
 
-Android manifest:
+Covered by the Quick start. For reference, what the package's manifest
+merges into the app: `INTERNET`, fine / coarse / background location,
+Bluetooth scan and connect (and the legacy pre-Android-12 ones),
+`FOREGROUND_SERVICE` with its location and connectedDevice types,
+`POST_NOTIFICATIONS`, `WAKE_LOCK`, and flutter_local_notifications'
+`ActionBroadcastReceiver` for Accept / Reject. Don't strip any of them with
+`tools:node="remove"`.
 
-```xml
-<uses-permission android:name="android.permission.INTERNET" />
-<uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
-<uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
-<uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
-<uses-permission android:name="android.permission.BLUETOOTH_SCAN" />
-<uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
-<uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-<uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
-<uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
-<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-```
-
-Inside `<application>`, for the Accept / Reject buttons:
-
-```xml
-<receiver
-    android:name="com.dexterous.flutterlocalnotifications.ActionBroadcastReceiver"
-    android:exported="false" />
-```
-
-And in the app's `build.gradle.kts` (flutter_local_notifications needs
-desugaring):
-
-```kotlin
-android { compileOptions { isCoreLibraryDesugaringEnabled = true } }
-dependencies { coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4") }
-```
-
-The service element itself comes from localization_engine's manifest. Don't
-strip `FOREGROUND_SERVICE*` with `tools:node="remove"`.
+If the app's Android Gradle Plugin can't find SDK 37, pin
+`permission_handler: ^12.0.1` (13.x pulls permission_handler_android 14,
+which compiles against it).
 
 ## Known limits
 

@@ -6,7 +6,7 @@ import 'dart:ui';
 import 'package:data_repository/data_repository.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_background_service/flutter_background_service.dart';
-import 'package:hive/hive.dart';
+import 'package:hive_flutter/hive_flutter.dart';
 import 'package:localization_engine/localization_engine.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -51,6 +51,13 @@ const _evJobDone = 'job_service_worker.jobDone';
 
 /// Service → app: the worker's position, a [WorkerLocation] as JSON.
 const _evLocation = 'job_service_worker.location';
+
+/// App → service: answer a job offer, `{jobId, answer: accept|reject}`.
+/// Answered with [_evJobAnswered].
+const _evAnswerJob = 'job_service_worker.answerJob';
+
+/// Service → app: `{jobId, answer, success, message}`.
+const _evJobAnswered = 'job_service_worker.jobAnswered';
 
 /// How long the service gets to report [_evStarted]. Its boot (engine,
 /// plugins, Hive, Data_Repository) takes about a second.
@@ -98,6 +105,22 @@ class JobServiceWorker {
   static SharedAuthStore? _authStore;
   static StreamSubscription<Map<String, dynamic>?>? _tokensSub;
 
+  /// Sets the app up for the worker: Hive, and DataRepository on [config]'s
+  /// server with the token store the service shares ([authStore]). Call
+  /// once in `main`, before `runApp`. When the app already set DataRepository
+  /// up itself, it's left as it is: it must have been given [authStore].
+  static Future<void> init(DataConfig config) async {
+    WidgetsFlutterBinding.ensureInitialized();
+    await Hive.initFlutter();
+    if (DataRepository.isReady) {
+      if (_authStore == null) {
+        _log('DataRepository was set up without JobServiceWorker.authStore(); the service will not see the sign-in');
+      }
+      return;
+    }
+    await DataRepository.init(config, auth: await authStore());
+  }
+
   /// The token store to give `DataRepository.init` in the app. The service
   /// shares it (see [SharedAuthStore]); with another store the service can't
   /// see the user's sign-in.
@@ -142,6 +165,41 @@ class JobServiceWorker {
       .on(_evLocation)
       .where((data) => data != null)
       .map((data) => WorkerLocation.fromJson(Map<String, dynamic>.from(data!)));
+
+  /// The venue and localization mode the worker last went online with, while
+  /// online; null while offline.
+  static Future<({String venueName, LocalizationMode mode})?> get onlineSettings async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.reload();
+    final encoded = prefs.getString(_configKey);
+    if (encoded == null) return null;
+    final config = WorkerConfiguration.fromJson(Map<String, dynamic>.from(jsonDecode(encoded) as Map));
+    return (venueName: config.venueName, mode: config.mode);
+  }
+
+  /// Accepts or rejects the offered job [jobId] from the app, the same as
+  /// the Accept / Reject buttons on its notification. The service answers
+  /// over its Porter socket, so the worker must be online. On a successful
+  /// accept the service starts sharing the worker's location and
+  /// [activeJobChanges] reports the job.
+  static Future<PorterJobResult> answerJob(String jobId, JobAnswer answer) async {
+    final service = FlutterBackgroundService();
+    if (!await service.isRunning()) return const PorterJobResult.failure('You are offline');
+    final reply = service
+        .on(_evJobAnswered)
+        .where((data) => data?['jobId'] == jobId && data?['answer'] == answer.name)
+        .first
+        .timeout(const Duration(seconds: 20));
+    service.invoke(_evAnswerJob, {'jobId': jobId, 'answer': answer.name});
+    try {
+      final data = await reply;
+      return data?['success'] == true
+          ? PorterJobResult(success: true, message: data?['message'] as String?)
+          : PorterJobResult.failure(data?['message'] as String? ?? 'Could not ${answer.name} the job');
+    } on TimeoutException {
+      return PorterJobResult.failure('No answer from the location service; try again');
+    }
+  }
 
   /// Changes to [activeJob] made by the service while the app's isolate is
   /// alive: the job after an accept, null after a cancel.
@@ -402,6 +460,19 @@ Future<void> jobServiceWorkerOnStart(ServiceInstance service) async {
     unawaited(_notifications?.showResult(jobId, 'Job delivered', 'Job $jobId is complete.'));
   });
 
+  service.on(_evAnswerJob).listen((data) async {
+    final jobId = data?['jobId'];
+    final answer = JobAnswer.values.where((a) => a.name == data?['answer']).firstOrNull;
+    if (jobId is! String || answer == null) return;
+    final result = await _answerJob(jobId, answer);
+    service.invoke(_evJobAnswered, {
+      'jobId': jobId,
+      'answer': answer.name,
+      'success': result.success,
+      'message': result.message,
+    });
+  });
+
   service.on(_evRestart).listen((_) async {
     final next = await _readConfig();
     if (next == null) return;
@@ -455,9 +526,9 @@ Future<void> _startSession(ServiceInstance service, WorkerConfiguration config) 
 }
 
 /// A tap on Accept / Reject in a job-offer notification.
-Future<void> _answerJob(String jobId, JobAnswer answer) async {
+Future<PorterJobResult> _answerJob(String jobId, JobAnswer answer) async {
   final session = _session;
-  if (session == null) return;
+  if (session == null) return const PorterJobResult.failure('You are offline');
   final result = await session.answerJob(jobId, answer);
   if (answer == JobAnswer.accept && result.success) {
     await _setActiveJob({'_id': jobId, ...?result.job?.raw});
@@ -470,4 +541,5 @@ Future<void> _answerJob(String jobId, JobAnswer answer) async {
         ? (answer == JobAnswer.accept ? 'Sharing your live location with the requester.' : 'Job $jobId $verb.')
         : (result.message ?? 'Job $jobId'),
   );
+  return result;
 }

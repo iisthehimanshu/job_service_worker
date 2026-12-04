@@ -1,25 +1,6 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <!-- Porter socket and tracking -->
-    <uses-permission android:name="android.permission.INTERNET" />
-
-    <!-- Localization: GPS, and BLE beacon scanning (positions are derived
-         from scan results, so no neverForLocation flag) -->
-    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
-    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
-    <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
-    <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
-    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
-    <uses-permission android:name="android.permission.BLUETOOTH_SCAN" />
-    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
-
-    <!-- The worker's foreground service and its notification. The service
-         itself (location|connectedDevice) is declared by localization_engine. -->
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
-    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <uses-permission android:name="android.permission.WAKE_LOCK" />
-
+    <!-- Permissions and the notification action receiver come from
+         job_service_worker's own manifest. -->
     <application
         android:label="Job Worker"
         android:name="${applicationName}"
@@ -47,10 +28,6 @@
         <meta-data
             android:name="flutterEmbedding"
             android:value="2" />
-        <!-- Accept / Reject on job-offer notifications (flutter_local_notifications). -->
-        <receiver
-            android:name="com.dexterous.flutterlocalnotifications.ActionBroadcastReceiver"
-            android:exported="false" />
     </application>
     <queries>
         <intent>

@@ -46,3 +46,10 @@ dev_dependencies:
   flutter_lints: ^6.0.0
 
 flutter:
+  # An Android plugin only so its manifest (permissions, the notification
+  # action receiver) merges into the host app's: hosts add none of it.
+  plugin:
+    platforms:
+      android:
+        package: com.iwayplus.job_service_worker
+        pluginClass: JobServiceWorkerPlugin

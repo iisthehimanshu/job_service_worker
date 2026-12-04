@@ -131,7 +131,7 @@ packages:
     source: hosted
     version: "3.0.8"
   data_repository:
-    dependency: "direct main"
+    dependency: transitive
     description:
       path: "."
       ref: main
@@ -443,7 +443,7 @@ packages:
     source: hosted
     version: "2.2.3"
   hive_flutter:
-    dependency: "direct main"
+    dependency: transitive
     description:
       name: hive_flutter
       sha256: dca1da446b1d808a51689fb5d0c6c9510c0a2ba01e22805d492c73b68e33eecc

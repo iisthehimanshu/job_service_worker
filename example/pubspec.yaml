@@ -30,11 +30,6 @@ dependencies:
 
   job_service_worker:
     path: ../
-  data_repository:
-    git:
-      url: https://github.com/iisthehimanshu/Data_Repository.git
-      ref: main
-  hive_flutter: ^1.1.0
   # 13.x pulls permission_handler_android 14, which compiles against SDK 37;
   # AGP 9.0.1 (android/settings.gradle.kts) can't find that platform under
   # its new `android-37.0` folder name. 12.x builds against 35.
