@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 
 import '../job_place.dart';
 import 'job_places.dart';
+import '../job_person.dart';
+import 'person_card.dart';
 import 'worker_style.dart';
 
 /// Shown after the worker marked a job delivered: a check, what was moved
@@ -99,6 +101,10 @@ class _JobDeliveredViewState extends State<JobDeliveredView> {
                   ],
                 ),
               ),
+              if (JobPerson.requesterOf(widget.job) case final requester?) ...[
+                const SizedBox(height: 20),
+                PersonCard(person: requester, caption: 'Requested by', compact: true),
+              ],
               const Spacer(),
               WorkerButton(
                 label: widget.online ? 'Back to waiting for jobs' : 'Done',

@@ -50,6 +50,7 @@ class _JobScreensPreviewState extends State<JobScreensPreview> {
           'venueName': widget.venueName,
           'sourceId': from.id,
           'destinationId': to.id,
+          'requestedBy': {'_id': 'preview-requester', 'name': 'Asha Verma', 'email': 'asha@example.com', 'mobile': null},
         });
   }
 

@@ -9,7 +9,7 @@ class WorkerSignInView extends StatefulWidget {
   const WorkerSignInView({
     super.key,
     required this.onSignedIn,
-    this.appId = 'cms',
+    this.appId = 'com.iwayplus.navigation',
     this.title = 'Sign in',
     this.subtitle,
   });

@@ -75,6 +75,31 @@ void main() {
     });
   });
 
+  group('JobPerson', () {
+    test('reads the populated requester and worker', () {
+      final job = {
+        'requestedBy': {'_id': 'r1', 'name': 'Requester 1', 'email': 'requester1@example.com', 'mobile': null},
+        'assignedTo': {'_id': 'w1', 'name': 'Porter 1', 'email': 'porter1@example.com', 'mobile': 9876543210},
+      };
+      final r = JobPerson.requesterOf(job)!;
+      expect(r.id, 'r1');
+      expect(r.name, 'Requester 1');
+      expect(r.mobile, isNull);
+      expect(r.initials, 'R1');
+      final w = JobPerson.workerOf(job)!;
+      expect(w.mobile, '9876543210');
+      expect(w.initials, 'P1');
+    });
+
+    test('a bare id, or nothing', () {
+      expect(JobPerson.fromJson('abc')!.displayName, isNull);
+      expect(JobPerson.fromJson('abc')!.initials, '?');
+      expect(JobPerson.fromJson(null), isNull);
+      expect(JobPerson.fromJson({'name': 'x'}), isNull);
+      expect(JobPerson.fromJson({'_id': '1', 'email': 'asha.verma@x.com'})!.initials, 'AV');
+    });
+  });
+
   test('jobTypeLabel reads the job type', () {
     expect(jobTypeLabel({'jobType': 'WHEEL_CHAIR'}), 'Wheel Chair');
     expect(jobTypeLabel({}), 'Job');

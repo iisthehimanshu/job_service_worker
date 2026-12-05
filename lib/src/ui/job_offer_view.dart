@@ -6,6 +6,8 @@ import '../job_notifications.dart';
 import '../job_place.dart';
 import '../job_service_worker.dart';
 import 'job_places.dart';
+import '../job_person.dart';
+import 'person_card.dart';
 import 'worker_style.dart';
 
 /// A job offer, full screen: what it is, where to pick up and deliver, and
@@ -140,6 +142,10 @@ class _JobOfferViewState extends State<JobOfferView> {
                         fallbackId: widget.offer['destinationId']?.toString(),
                         loading: _loading,
                       ),
+                      if (JobPerson.requesterOf(widget.offer) case final requester?) ...[
+                        const SizedBox(height: 18),
+                        PersonCard(person: requester, caption: 'Requested by', dark: true, compact: true),
+                      ],
                     ],
                   ),
                 ),

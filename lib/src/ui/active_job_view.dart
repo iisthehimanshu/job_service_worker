@@ -10,6 +10,8 @@ import '../job_service_worker.dart';
 import '../worker_location.dart';
 import '../worker_readiness.dart';
 import 'job_places.dart';
+import '../job_person.dart';
+import 'person_card.dart';
 import 'slide_to_confirm.dart';
 import 'worker_style.dart';
 
@@ -312,6 +314,10 @@ class _ActiveJobViewState extends State<ActiveJobView> with WidgetsBindingObserv
               child: const Text('Show on map'),
             ),
           ),
+          if (JobPerson.requesterOf(job) case final requester?) ...[
+            const Padding(padding: EdgeInsets.symmetric(vertical: 14), child: Divider(height: 1, color: WorkerColors.divider)),
+            PersonCard(person: requester, caption: 'Requested by'),
+          ],
           const SizedBox(height: 18),
           if (delivery)
             SlideToConfirm(label: 'Slide to mark delivered', busy: _completing, onConfirmed: _complete)

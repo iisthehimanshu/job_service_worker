@@ -39,6 +39,8 @@ dependencies:
       url: https://github.com/iisthehimanshu/unified_map_view.git
       ref: main
   maplibre_gl: ^0.26.1
+  # Call / Email on the requester's card.
+  url_launcher: ^6.3.0
 
 dev_dependencies:
   flutter_test:
