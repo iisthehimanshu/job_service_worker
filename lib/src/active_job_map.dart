@@ -33,8 +33,8 @@ class ActiveJobMap extends StatefulWidget {
     this.pickup,
     this.destination,
     this.target,
+    this.route = const [],
     this.padding = EdgeInsets.zero,
-    this.zoom = 19,
   });
 
   final String venueName;
@@ -44,10 +44,12 @@ class ActiveJobMap extends StatefulWidget {
   /// The place to show. Changing it moves the camera there.
   final JobTarget? target;
 
-  final EdgeInsets padding;
+  /// The path to draw (Data_Repository's `routing.masterPath3d`), across
+  /// floors. Only the part on the floor the map shows is drawn; a new list
+  /// replaces the old path.
+  final List<PathPoint> route;
 
-  /// The zoom of the camera's moves to the worker or a place.
-  final double zoom;
+  final EdgeInsets padding;
 
   @override
   State<ActiveJobMap> createState() => _ActiveJobMapState();
@@ -64,6 +66,16 @@ const _outdoorBuilding = 'job_service_worker.outdoor';
 const _pickupPin = 'jobpinpickup';
 const _destinationPin = 'jobpindestination';
 
+/// Route polyline ids: `jobroute<n>`, one per run of the path on the shown
+/// floor. No "path" and no building id in them: the map removes polylines
+/// by substring on its own path redraws and floor changes. `path: true` in
+/// the properties still puts them on the path layer (white casing, arrows).
+const _routePrefix = 'jobroute';
+const _routeColor = '#448AFF';
+
+/// The zoom of the camera's moves to the worker or a place.
+const _zoom = 19.0;
+
 class _ActiveJobMapState extends State<ActiveJobMap> {
   UnifiedMapController? _controller;
   StreamSubscription<WorkerLocation>? _locations;
@@ -79,6 +91,11 @@ class _ActiveJobMapState extends State<ActiveJobMap> {
 
   /// The pins on the map now, and what they were drawn for.
   final _shownPins = <String, JobPlace>{};
+
+  /// The route polylines on the map now, and what they were drawn for.
+  final _routeIds = <String>[];
+  String? _routeDrawn;
+  bool _drawingRoute = false;
 
   @override
   void initState() {
@@ -107,13 +124,14 @@ class _ActiveJobMapState extends State<ActiveJobMap> {
         mapLocation: latest == null
             ? MapLocation(latitude: 21.7679, longitude: 78.8718)
             : MapLocation(latitude: latest.latitude, longitude: latest.longitude),
-        zoom: latest == null ? 3 : widget.zoom,
+        zoom: latest == null ? 3 : _zoom,
         bearing: 0,
         tilt: 0,
       ),
       onVenueRendered: _onVenueRendered,
     );
     controller.addListener(_syncPins);
+    controller.addListener(_syncRoute);
     setState(() => _controller = controller);
   }
 
@@ -131,6 +149,7 @@ class _ActiveJobMapState extends State<ActiveJobMap> {
       await _showTarget();
     }
     _syncPins();
+    _syncRoute();
   }
 
   @override
@@ -141,6 +160,56 @@ class _ActiveJobMapState extends State<ActiveJobMap> {
     if (old.padding != widget.padding) controller.setContentInsets(widget.padding);
     if (old.pickup != widget.pickup || old.destination != widget.destination) _syncPins();
     if (old.target != widget.target) _showTarget();
+    if (!identical(old.route, widget.route)) _syncRoute();
+  }
+
+  /// The floor the map shows for the route: that of the target place's
+  /// building, else of the building in focus.
+  int? get _shownFloor {
+    final controller = _controller;
+    if (controller == null) return null;
+    final bid = _targetPlace?.buildingId ?? widget.pickup?.buildingId ?? widget.destination?.buildingId;
+    return (bid == null ? null : controller.selectedFloor[bid]) ?? controller.focusBuildingSelectedFloor;
+  }
+
+  /// Draws the route's runs on the shown floor, replacing what was drawn.
+  /// Runs on every map change, so it only redraws when the route or the
+  /// floor changed.
+  Future<void> _syncRoute() async {
+    final controller = _controller;
+    if (controller == null || !_venueRendered || _drawingRoute) return;
+    final route = widget.route;
+    final floor = _shownFloor;
+    final key = '${identityHashCode(route)}|$floor';
+    if (key == _routeDrawn) return;
+    _drawingRoute = true;
+    try {
+      for (final id in _routeIds) {
+        await controller.removePolyline(id);
+      }
+      _routeIds.clear();
+      final runs = <List<MapLocation>>[];
+      for (var i = 0; i < route.length; i++) {
+        if (route[i].level != floor) continue;
+        final at = MapLocation(latitude: route[i].latitude, longitude: route[i].longitude);
+        if (i == 0 || route[i - 1].level != floor) runs.add([]);
+        runs.last.add(at);
+      }
+      for (final run in runs.where((r) => r.length >= 2)) {
+        final id = '$_routePrefix${_routeIds.length}';
+        _routeIds.add(id);
+        await controller.addPolyline(GeoJsonPolyline(
+          id: id,
+          points: run,
+          properties: const {'path': true, 'style': 'solid', 'fillColor': _routeColor, 'width': 8.0, 'fillOpacity': 1.0},
+        ));
+      }
+      _routeDrawn = key;
+    } finally {
+      _drawingRoute = false;
+    }
+    // The route or floor may have changed while drawing.
+    if (mounted && '${identityHashCode(widget.route)}|$_shownFloor' != _routeDrawn) _syncRoute();
   }
 
   JobPlace? get _targetPlace => switch (widget.target) {
@@ -155,7 +224,7 @@ class _ActiveJobMapState extends State<ActiveJobMap> {
     final place = _targetPlace;
     if (controller == null || place == null || !_venueRendered) return;
     await _switchFloor(place.buildingId, place.floor);
-    await controller.animateCamera(place.location, zoom: widget.zoom, duration: const Duration(milliseconds: 600));
+    await controller.animateCamera(place.location, zoom: _zoom, duration: const Duration(milliseconds: 600));
   }
 
   Future<void> _switchFloor(String? bid, int? floor) async {
@@ -216,7 +285,7 @@ class _ActiveJobMapState extends State<ActiveJobMap> {
     );
     if (_focused) return;
     _focused = true;
-    controller.animateCamera(point, zoom: widget.zoom, duration: const Duration(milliseconds: 600));
+    controller.animateCamera(point, zoom: _zoom, duration: const Duration(milliseconds: 600));
   }
 
   /// The recenter button: the worker's floor, and the camera on the worker.
@@ -227,7 +296,7 @@ class _ActiveJobMapState extends State<ActiveJobMap> {
     if (l.indoor) await _switchFloor(l.buildingId, l.floor);
     await controller.animateCamera(
       MapLocation(latitude: l.latitude, longitude: l.longitude),
-      zoom: widget.zoom,
+      zoom: _zoom,
       duration: const Duration(milliseconds: 600),
     );
   }
@@ -236,6 +305,7 @@ class _ActiveJobMapState extends State<ActiveJobMap> {
   void dispose() {
     _locations?.cancel();
     _controller?.removeListener(_syncPins);
+    _controller?.removeListener(_syncRoute);
     _controller?.dispose();
     super.dispose();
   }

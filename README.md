@@ -13,9 +13,10 @@ The Porter worker's online mode. While the worker is online it:
   stops scanning,
 - on a job offer (`service-alert-<userId>`) shows a pop-up notification over
   whatever app is open: job type, venue, source and destination ids, with
-  **Accept** and **Reject**. The buttons call Data_Repository's
-  `porter.worker.acceptJob` / `rejectJob` without opening the app, and the
-  notification then shows the result. Offers also reach the app through
+  **Accept** and **Ignore**. Accept calls Data_Repository's
+  `porter.worker.acceptJob` without opening the app, and the notification
+  then shows the result. Ignore calls no API; it only removes the
+  notification. Offers also reach the app through
   `JobServiceWorker.serviceAlerts`,
 - after an accept, starts scanning again and sends every position on
   **`send-tracking`** (`id` = the
@@ -64,7 +65,7 @@ import 'package:job_service_worker/job_service_worker.dart';
 
 Future<void> main() async {
   await JobServiceWorker.init(const DataConfig(baseUrl: 'https://maps.iwayplus.in', apiKey: '<key>'));
-  runApp(const MaterialApp(home: JobWorkerScreen(venueName: 'DEPwd')));
+  runApp(const MaterialApp(home: JobWorkerScreen(defaultVenueName: 'DEPwd')));
 }
 ```
 
@@ -78,14 +79,8 @@ foreground service.
 
 | Parameter | Default | |
 |---|---|---|
-| `venueName` | null | Fixed venue. Null: home asks for it |
-| `defaultVenueName` | null | Prefill for that field (then the worker's last venue) |
-| `mode` | null | Fixed `LocalizationMode`. Null: home offers all three |
+| `defaultVenueName` | null | Prefills the venue field (then the worker's last venue) |
 | `appId` | `'cms'` | Sent with the built-in sign-in |
-| `title` | `'Worker'` | Name in the home header |
-| `signedOutBuilder` | null | Your own sign-in screen. Null: `WorkerSignInView` |
-| `onSignedOut` | null | Called after Sign out from the menu |
-| `showPreview` | debug builds | "Preview job screens" in the menu, with a made-up job |
 
 It uses its own theme (`workerTheme()`), whatever the app's is.
 
@@ -97,11 +92,11 @@ An app that already sets up `DataRepository` itself must pass
 The pieces `JobWorkerScreen` is made of are exported too:
 
 - Screens: `JobOfferView`, `ActiveJobView`, `JobDeliveredView`,
-  `WorkerSignInView`, `JobScreensPreview`.
+  `WorkerSignInView`.
 - Parts: `ActiveJobMap` (map, pins, floor column, recenter),
-  `WorkerStatusCard`, `ReadyChecksList`, `PlaceLine`, `SlideToConfirm`,
+  `WorkerStatusCard`, `ReadyChecksList`, `PlaceLine`,
   `WorkerButton`, `PlaceBadge`, `MapChip`, `WorkerColors`, `workerTheme()`.
-- Data: `WorkerReadiness` (`check` / `fix`), `JobPlace` (`resolve`, `all`),
+- Data: `WorkerReadiness` (`check` / `fix`), `JobPlace` (`resolve`),
   and the `JobServiceWorker` API below.
 
 ## Using the API directly
@@ -148,7 +143,7 @@ merges into the app: `INTERNET`, fine / coarse / background location,
 Bluetooth scan and connect (and the legacy pre-Android-12 ones),
 `FOREGROUND_SERVICE` with its location and connectedDevice types,
 `POST_NOTIFICATIONS`, `WAKE_LOCK`, and flutter_local_notifications'
-`ActionBroadcastReceiver` for Accept / Reject. Don't strip any of them with
+`ActionBroadcastReceiver` for Accept / Ignore. Don't strip any of them with
 `tools:node="remove"`.
 
 If the app's Android Gradle Plugin can't find SDK 37, pin

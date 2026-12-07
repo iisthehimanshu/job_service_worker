@@ -31,8 +31,9 @@ class WorkerSession {
   /// Called with each job offer's raw payload.
   final void Function(Map<String, dynamic> alert)? onServiceAlert;
 
-  /// Called with the id of a job the requester canceled.
-  final void Function(String jobId)? onJobCanceled;
+  /// The requester canceled a job this worker held: its id, and the job as
+  /// the server sent it (`requestedBy` filled in).
+  final void Function(String jobId, Map<String, dynamic> job)? onJobCanceled;
 
   /// Called with every engine location that has a beacon or GPS fix, while
   /// scanning runs (for a job or a "Send location").
@@ -94,6 +95,9 @@ class WorkerSession {
       ..add(porter.worker.serviceAlerts.listen(_onServiceAlert))
       ..add(porter.worker.jobCanceled.listen(_onJobCanceled))
       ..add(repo.authExpired.listen((_) {
+        // A refused refresh can be the app having refreshed first; then the
+        // store kept the app's new tokens and this worker is still signed in.
+        if (repo.auth.isSignedIn) return;
         _signedOut = true;
         _retry?.cancel();
         _log('signed out (refresh token rejected); sign in again in the app');
@@ -269,27 +273,25 @@ class WorkerSession {
     } else {
       _log('job $id canceled by the requester');
     }
-    onJobCanceled?.call(id);
+    onJobCanceled?.call(id, update.job.raw);
   }
 
-  /// Accepts or rejects [jobId]. On a successful accept, scanning starts (or
-  /// keeps running) and every position goes out on `send-tracking`.
+  /// Accepts [jobId], or ignores it (no API call). On a successful accept,
+  /// scanning starts (or keeps running) and every position goes out on
+  /// `send-tracking`.
   Future<PorterJobResult> answerJob(String jobId, JobAnswer answer) async {
-    final worker = _porter.worker;
-    final result = switch (answer) {
-      JobAnswer.accept => await worker.acceptJob(jobId),
-      JobAnswer.reject => await worker.rejectJob(jobId),
-    };
-    _log('${answer.name} job $jobId: ${result.success ? 'ok' : 'failed: ${result.message}'}');
-    if (answer == JobAnswer.accept && result.success) {
+    if (answer == JobAnswer.ignore) {
+      _log('ignored job $jobId');
+      return const PorterJobResult(success: true, message: 'Ignored');
+    }
+    final result = await _porter.worker.acceptJob(jobId);
+    _log('accept job $jobId: ${result.success ? 'ok' : 'failed: ${result.message}'}');
+    if (result.success) {
       _activeJobId = jobId;
       _tracked = 0;
       _startEngine();
       final latest = _latest;
       if (latest != null) _track({...latest, 't': DateTime.now().millisecondsSinceEpoch});
-    } else if (answer == JobAnswer.reject && jobId == _activeJobId) {
-      _activeJobId = null;
-      unawaited(_stopEngineIfIdle());
     }
     return result;
   }
@@ -357,7 +359,13 @@ Map<String, dynamic>? buildTrackingPayload({
   final gps = location['gpsLocation'] as Map?;
   if (beacon == null && gps == null) return null;
 
-  int? digits(Object? v) => v is num ? int.tryParse(v.toString().replaceAll('.', '')) : null;
+  // The server puts the dot back after the first two digits, so 8.5 goes as
+  // "085": as a number the leading zero would be lost and it would read 85.
+  Object? digits(Object? v) {
+    if (v is! num) return null;
+    final d = v.toString().replaceAll('.', '');
+    return v >= 0 && v < 10 ? '0$d' : int.tryParse(d);
+  }
   final floor = beacon?['floor'] as int?;
 
   final pts = <String, dynamic>{

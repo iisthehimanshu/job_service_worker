@@ -1,8 +1,9 @@
 import 'dart:async';
+import 'dart:math' as math;
 
+import 'package:data_repository/data_repository.dart';
 import 'package:flutter/material.dart';
 import 'package:localization_engine/localization_engine.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 
 import '../active_job_map.dart';
 import '../job_place.dart';
@@ -12,17 +13,18 @@ import '../worker_readiness.dart';
 import 'job_places.dart';
 import '../job_person.dart';
 import 'person_card.dart';
-import 'slide_to_confirm.dart';
 import 'worker_style.dart';
 
 /// The accepted job, map first: the venue map fills the screen with the
 /// worker's live position and the two places pinned; a sheet at the bottom
-/// says where to go next. The worker heads for the pick-up first, taps
-/// "Head to delivery", and slides to mark the job delivered
-/// ([JobServiceWorker.completeJob]).
+/// says where to go next. The worker heads for the pick-up first along the
+/// path from their position (Data_Repository's `routing.masterPath3d`),
+/// taps "Picked up", follows the path from the pick-up to the delivery, and
+/// taps "Delivered" ([JobServiceWorker.completeJob]).
 ///
-/// The server has no picked-up state, so which place the worker is heading
-/// for is kept on this phone only.
+/// "Picked up" marks the job `PICKED` on the server
+/// ([JobServiceWorker.pickUpJob]), which tells the requester; a job that
+/// opens `PICKED` heads for the delivery.
 ///
 /// A red banner says when the worker's position can't be shared: offline,
 /// Bluetooth off, or no position for a while.
@@ -32,6 +34,7 @@ class ActiveJobView extends StatefulWidget {
     required this.job,
     required this.venueName,
     required this.onCompleted,
+    this.onRemoved,
     this.onGoOnline,
   });
 
@@ -43,6 +46,10 @@ class ActiveJobView extends StatefulWidget {
 
   /// Called with the job after the server marked it delivered.
   final void Function(Map<String, dynamic> job) onCompleted;
+
+  /// Called after a job the server refused to pick up or complete was
+  /// removed from this phone ([JobServiceWorker.dropActiveJob]).
+  final VoidCallback? onRemoved;
 
   /// Offered on the "You're offline" banner when set.
   final Future<void> Function()? onGoOnline;
@@ -67,20 +74,31 @@ class _ActiveJobViewState extends State<ActiveJobView> with WidgetsBindingObserv
   Timer? _ticker;
   StreamSubscription<WorkerLocation>? _locations;
 
-  bool _completing = false;
+  bool _sending = false;
   bool _goingOnline = false;
+
+  /// The path on the map, and what it was asked for.
+  List<PathPoint> _route = const [];
+  String? _routeStatus;
+  WorkerLocation? _latest;
+
+  /// Where the path to the pick-up starts, and when it was asked for: it is
+  /// asked again once the worker moves away from there.
+  WorkerLocation? _routeFrom;
+  DateTime? _routeAt;
+  bool _deliveryRouted = false;
+  int _routeRequest = 0;
 
   final _sheetKey = GlobalKey();
   double _sheetHeight = 260;
 
   String get _venue => jobVenue(widget.job, widget.venueName);
-  String get _targetKey => 'job_service_worker.target.${jobId(widget.job)}';
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _readTarget();
+    if (widget.job['status'] == JobStatus.picked.wire) _target = JobTarget.delivery;
     resolveJobPlaces(_venue, widget.job).then((p) {
       if (!mounted) return;
       setState(() {
@@ -88,11 +106,14 @@ class _ActiveJobViewState extends State<ActiveJobView> with WidgetsBindingObserv
         _destination = p.destination;
         _loadingPlaces = false;
       });
+      _updateRoute();
     });
-    _locations = JobServiceWorker.locations.listen((_) {
+    _locations = JobServiceWorker.locations.listen((l) {
       final wasLost = _lost;
       _lastFix = DateTime.now();
+      _latest = l;
       if (wasLost && mounted) setState(() {});
+      _updateRoute();
     });
     _checkStatus();
     _ticker = Timer.periodic(const Duration(seconds: 5), (_) => _checkStatus());
@@ -103,16 +124,85 @@ class _ActiveJobViewState extends State<ActiveJobView> with WidgetsBindingObserv
     if (state == AppLifecycleState.resumed) _checkStatus();
   }
 
-  Future<void> _readTarget() async {
-    final prefs = await SharedPreferences.getInstance();
-    final saved = prefs.getString(_targetKey);
-    if (saved == JobTarget.delivery.name && mounted) setState(() => _target = JobTarget.delivery);
+  void _setTarget(JobTarget target) {
+    setState(() {
+      _target = target;
+      // The old path goes at once; the new one follows.
+      _route = const [];
+      _routeStatus = null;
+      _routeFrom = null;
+      _deliveryRouted = false;
+    });
+    _updateRoute();
   }
 
-  Future<void> _setTarget(JobTarget target) async {
-    setState(() => _target = target);
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_targetKey, target.name);
+  static PathPoint _point(JobPlace p) =>
+      PathPoint(latitude: p.location.latitude, longitude: p.location.longitude, level: p.floor ?? 0);
+
+  /// Asks for the path when there's a new reason to: heading for the
+  /// pick-up, from the worker's position (again after they moved 15 m or
+  /// changed floor, at most every 10 s); heading for the delivery, once,
+  /// from the pick-up.
+  void _updateRoute() {
+    if (!mounted || _loadingPlaces) return;
+    if (_target == JobTarget.delivery) {
+      final from = _pickup, to = _destination;
+      if (_deliveryRouted) return;
+      if (from == null || to == null) {
+        setState(() => _routeStatus = 'No path: a place is missing from the map');
+        return;
+      }
+      _deliveryRouted = true;
+      _fetchRoute(_point(from), _point(to));
+      return;
+    }
+    final to = _pickup;
+    if (to == null) {
+      setState(() => _routeStatus = 'No path: the pick-up is missing from the map');
+      return;
+    }
+    final at = _latest;
+    if (at == null) {
+      if (_route.isEmpty) setState(() => _routeStatus = 'Waiting for your position to show the path');
+      return;
+    }
+    final from = _routeFrom;
+    final moved = from == null || from.floor != at.floor || _metres(from, at) > 15;
+    final due = _routeAt == null || DateTime.now().difference(_routeAt!) > const Duration(seconds: 10);
+    if (!moved || !due) return;
+    _routeFrom = at;
+    _fetchRoute(
+      PathPoint(latitude: at.latitude, longitude: at.longitude, level: at.floor),
+      _point(to),
+    );
+  }
+
+  Future<void> _fetchRoute(PathPoint from, PathPoint to) async {
+    final request = ++_routeRequest;
+    _routeAt = DateTime.now();
+    if (_route.isEmpty) setState(() => _routeStatus = 'Finding the path…');
+    final result = await DataRepository.instance.routing.masterPath3d(source: from, destination: to);
+    if (!mounted || request != _routeRequest) return;
+    setState(() {
+      if (result.success) {
+        _route = result.path;
+        _routeStatus = null;
+      } else if (_route.isEmpty) {
+        _routeStatus = 'No path found${result.message == null ? '' : ': ${result.message}'}';
+      }
+    });
+    // A failed path to the delivery can be asked for again.
+    if (!result.success && _target == JobTarget.delivery) _deliveryRouted = false;
+  }
+
+  static double _metres(WorkerLocation a, WorkerLocation b) {
+    const r = 6371000.0;
+    double rad(double d) => d * math.pi / 180;
+    final dLat = rad(b.latitude - a.latitude);
+    final dLon = rad(b.longitude - a.longitude);
+    final h = math.pow(math.sin(dLat / 2), 2) +
+        math.cos(rad(a.latitude)) * math.cos(rad(b.latitude)) * math.pow(math.sin(dLon / 2), 2);
+    return 2 * r * math.asin(math.sqrt(h));
   }
 
   /// Online, and Bluetooth when the mode the worker went online with uses it.
@@ -139,19 +229,33 @@ class _ActiveJobViewState extends State<ActiveJobView> with WidgetsBindingObserv
     return DateTime.now().difference(since) > _lostAfter;
   }
 
-  Future<void> _complete() async {
-    setState(() => _completing = true);
-    final result = await JobServiceWorker.completeJob();
+  /// "Picked up" ([JobServiceWorker.pickUpJob]), then the path to the
+  /// delivery; "Delivered" ([JobServiceWorker.completeJob]), then
+  /// [ActiveJobView.onCompleted].
+  ///
+  /// When the server answers no, e.g. "You don't have access to pick up this
+  /// job", the job was canceled (maybe while the worker was offline) or isn't
+  /// this worker's any more: it's removed from this phone at once, with a
+  /// note saying why.
+  Future<void> _send({required bool delivered}) async {
+    setState(() => _sending = true);
+    final result = delivered ? await JobServiceWorker.completeJob() : await JobServiceWorker.pickUpJob();
     if (!mounted) return;
-    setState(() => _completing = false);
+    setState(() => _sending = false);
+    final what = delivered ? 'delivered' : 'picked up';
+    final messenger = ScaffoldMessenger.of(context);
     if (result.success) {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.remove(_targetKey);
-      widget.onCompleted(widget.job);
+      delivered ? widget.onCompleted(widget.job) : _setTarget(JobTarget.delivery);
+    } else if (result.statusCode == 400) {
+      await JobServiceWorker.dropActiveJob();
+      messenger.showSnackBar(SnackBar(
+        content: Text('Job removed: the server would not mark it $what (${result.message ?? 'no reason given'}). '
+            'It may have been canceled.'),
+        duration: const Duration(seconds: 6),
+      ));
+      widget.onRemoved?.call();
     } else {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Not marked delivered: ${result.message ?? 'unknown error'}')),
-      );
+      messenger.showSnackBar(SnackBar(content: Text('Not marked $what: ${result.message ?? 'unknown error'}')));
     }
   }
 
@@ -198,6 +302,7 @@ class _ActiveJobViewState extends State<ActiveJobView> with WidgetsBindingObserv
               pickup: _pickup,
               destination: _destination,
               target: _loadingPlaces ? null : _target,
+              route: _route,
               padding: EdgeInsets.only(top: top + 64, bottom: _sheetHeight),
             ),
           ),
@@ -221,6 +326,19 @@ class _ActiveJobViewState extends State<ActiveJobView> with WidgetsBindingObserv
                     ],
                   ),
                 ),
+                if (_routeStatus case final status?) ...[
+                  const SizedBox(height: 8),
+                  MapChip(
+                    child: Flexible(
+                      child: Text(
+                        status,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 14, color: WorkerColors.muted),
+                      ),
+                    ),
+                  ),
+                ],
                 if (_banner() case final banner?) ...[const SizedBox(height: 10), banner],
               ],
             ),
@@ -304,15 +422,6 @@ class _ActiveJobViewState extends State<ActiveJobView> with WidgetsBindingObserv
             place: delivery ? _pickup : _destination,
             fallbackId: (delivery ? job['sourceId'] : job['destinationId'])?.toString(),
             loading: _loadingPlaces,
-            trailing: TextButton(
-              onPressed: () => _setTarget(delivery ? JobTarget.pickup : JobTarget.delivery),
-              style: TextButton.styleFrom(
-                foregroundColor: WorkerColors.greenText,
-                minimumSize: const Size(48, 48),
-                textStyle: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
-              ),
-              child: const Text('Show on map'),
-            ),
           ),
           if (JobPerson.requesterOf(job) case final requester?) ...[
             const Padding(padding: EdgeInsets.symmetric(vertical: 14), child: Divider(height: 1, color: WorkerColors.divider)),
@@ -320,12 +429,18 @@ class _ActiveJobViewState extends State<ActiveJobView> with WidgetsBindingObserv
           ],
           const SizedBox(height: 18),
           if (delivery)
-            SlideToConfirm(label: 'Slide to mark delivered', busy: _completing, onConfirmed: _complete)
+            WorkerButton(
+              label: 'Delivered',
+              icon: const Icon(Icons.check_rounded),
+              busy: _sending,
+              onPressed: () => _send(delivered: true),
+            )
           else
             WorkerButton(
-              label: 'Head to delivery',
-              icon: const Icon(Icons.arrow_forward_rounded),
-              onPressed: () => _setTarget(JobTarget.delivery),
+              label: 'Picked up',
+              icon: const Icon(Icons.inventory_2_outlined),
+              busy: _sending,
+              onPressed: () => _send(delivered: false),
             ),
         ],
       ),

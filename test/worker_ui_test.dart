@@ -1,6 +1,6 @@
-import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:job_service_worker/job_service_worker.dart';
+import 'package:unified_map_view/unified_map_view.dart' show MapLocation;
 
 void main() {
   group('JobPlace.fromGeoJson', () {
@@ -86,7 +86,7 @@ void main() {
       expect(r.name, 'Requester 1');
       expect(r.mobile, isNull);
       expect(r.initials, 'R1');
-      final w = JobPerson.workerOf(job)!;
+      final w = JobPerson.fromJson(job['assignedTo'])!;
       expect(w.mobile, '9876543210');
       expect(w.initials, 'P1');
     });
@@ -98,6 +98,17 @@ void main() {
       expect(JobPerson.fromJson({'name': 'x'}), isNull);
       expect(JobPerson.fromJson({'_id': '1', 'email': 'asha.verma@x.com'})!.initials, 'AV');
     });
+  });
+
+  test('jobCanceledMessage names the requester and the trip', () {
+    final job = {
+      'sourceId': 's1',
+      'destinationId': 'd1',
+      'requestedBy': {'_id': 'r1', 'name': 'Asha Verma'},
+    };
+    const pickup = JobPlace(id: 's1', name: 'Admin Section', location: MapLocation(latitude: 1, longitude: 2));
+    expect(jobCanceledMessage(job, pickup: pickup), 'Asha Verma canceled the job from Admin Section to d1.');
+    expect(jobCanceledMessage({'requestedBy': 'r1'}), 'The requester canceled the job.');
   });
 
   test('jobTypeLabel reads the job type', () {
@@ -117,26 +128,5 @@ void main() {
     expect(r.describe(ReadinessCheck.location), 'Only while using the app');
     expect(r.ok(ReadinessCheck.bluetooth), isTrue);
     expect(r.ready, isFalse);
-  });
-
-  testWidgets('SlideToConfirm confirms only after a full slide', (tester) async {
-    var confirmed = 0;
-    await tester.pumpWidget(MaterialApp(
-      home: Scaffold(
-        body: Center(
-          child: SizedBox(
-            width: 320,
-            child: SlideToConfirm(label: 'Slide to mark delivered', onConfirmed: () async => confirmed++),
-          ),
-        ),
-      ),
-    ));
-    final knob = find.byIcon(Icons.arrow_forward_rounded);
-    await tester.drag(knob, const Offset(100, 0));
-    await tester.pumpAndSettle();
-    expect(confirmed, 0);
-    await tester.drag(knob, const Offset(400, 0));
-    await tester.pumpAndSettle();
-    expect(confirmed, 1);
   });
 }

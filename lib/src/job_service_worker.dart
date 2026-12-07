@@ -12,6 +12,8 @@ import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'job_notifications.dart';
+import 'job_place.dart';
+import 'ui/job_places.dart' show jobCanceledMessage, jobId, jobVenue;
 import 'shared_auth_store.dart';
 import 'worker_configuration.dart';
 import 'worker_location.dart';
@@ -43,6 +45,10 @@ const _evPong = 'job_service_worker.pong';
 /// Service → app: a job offer (`service-alert-<userId>`), its raw payload.
 const _evServiceAlert = 'job_service_worker.serviceAlert';
 
+/// Service → app: the requester canceled a job this worker held;
+/// `{job: {...}}`, sent before the active job is cleared.
+const _evJobCanceled = 'job_service_worker.jobCanceled';
+
 /// Service → app: the accepted job changed; `{job: {...}}` or `{job: null}`.
 const _evActiveJob = 'job_service_worker.activeJob';
 
@@ -52,7 +58,7 @@ const _evJobDone = 'job_service_worker.jobDone';
 /// Service → app: the worker's position, a [WorkerLocation] as JSON.
 const _evLocation = 'job_service_worker.location';
 
-/// App → service: answer a job offer, `{jobId, answer: accept|reject}`.
+/// App → service: answer a job offer, `{jobId, answer: accept|ignore}`.
 /// Answered with [_evJobAnswered].
 const _evAnswerJob = 'job_service_worker.answerJob';
 
@@ -147,6 +153,14 @@ class JobServiceWorker {
       .where((data) => data != null)
       .map((data) => Map<String, dynamic>.from(data!));
 
+  /// Jobs this worker held that the requester canceled (`job-canceled`), as
+  /// the server sent them, merged over the saved [activeJob]. Only while the
+  /// app's isolate is alive; the service also shows a notification.
+  static Stream<Map<String, dynamic>> get jobCancellations => FlutterBackgroundService()
+      .on(_evJobCanceled)
+      .where((data) => data?['job'] is Map)
+      .map((data) => Map<String, dynamic>.from(data!['job'] as Map));
+
   /// The job this worker accepted (from the job-offer notification) and
   /// hasn't completed, as the server sent it (`_id`, `sourceId`,
   /// `destinationId`, `venueName`, `jobType`, ...). Null when there is none.
@@ -177,14 +191,22 @@ class JobServiceWorker {
     return (venueName: config.venueName, mode: config.mode);
   }
 
-  /// Accepts or rejects the offered job [jobId] from the app, the same as
-  /// the Accept / Reject buttons on its notification. The service answers
+  /// Accepts or ignores the offered job [jobId] from the app, the same as
+  /// the Accept / Ignore buttons on its notification. The service accepts
   /// over its Porter socket, so the worker must be online. On a successful
   /// accept the service starts sharing the worker's location and
   /// [activeJobChanges] reports the job.
+  ///
+  /// [JobAnswer.ignore] calls no API and always succeeds: it only removes
+  /// the offer's notification.
   static Future<PorterJobResult> answerJob(String jobId, JobAnswer answer) async {
     final service = FlutterBackgroundService();
-    if (!await service.isRunning()) return const PorterJobResult.failure('You are offline');
+    final running = await service.isRunning();
+    if (answer == JobAnswer.ignore) {
+      if (running) service.invoke(_evAnswerJob, {'jobId': jobId, 'answer': answer.name});
+      return const PorterJobResult(success: true, message: 'Ignored');
+    }
+    if (!running) return const PorterJobResult.failure('You are offline');
     final reply = service
         .on(_evJobAnswered)
         .where((data) => data?['jobId'] == jobId && data?['answer'] == answer.name)
@@ -209,19 +231,46 @@ class JobServiceWorker {
 
   /// Marks [activeJob] delivered with Data_Repository's
   /// `porter.worker.completeJob`, over REST from the app, so it works online
-  /// or offline. On success the service stops sending `send-tracking` and
+  /// or offline. The server only completes a job [pickUpJob] marked
+  /// `PICKED`. On success the service stops sending `send-tracking` and
   /// [activeJob] is cleared.
   static Future<PorterJobResult> completeJob() async {
     final job = await activeJob;
-    final jobId = job?['_id'] ?? job?['id'];
-    if (jobId is! String) return const PorterJobResult.failure('No accepted job');
-    final result = await DataRepository.instance.porter.worker.completeJob(jobId, via: PorterChannel.http);
-    _log('complete job $jobId: ${result.success ? 'ok' : 'failed: ${result.message}'}');
+    final id = job == null ? null : jobId(job);
+    if (id == null) return const PorterJobResult.failure('No accepted job');
+    final result = await DataRepository.instance.porter.worker.completeJob(id, via: PorterChannel.http);
+    _log('complete job $id: ${result.success ? 'ok' : 'failed: ${result.message}'}');
     if (result.success) {
       await _saveActiveJob(null);
-      FlutterBackgroundService().invoke(_evJobDone, {'jobId': jobId});
+      FlutterBackgroundService().invoke(_evJobDone, {'jobId': id});
     }
     return result;
+  }
+
+  /// Marks [activeJob] picked up with Data_Repository's
+  /// `porter.worker.pickJob`, over REST from the app: the job becomes
+  /// `PICKED` and the requester hears `job-picked-up`. Needed before
+  /// [completeJob].
+  static Future<PorterJobResult> pickUpJob() async {
+    final job = await activeJob;
+    final id = job == null ? null : jobId(job);
+    if (job == null || id == null) return const PorterJobResult.failure('No accepted job');
+    final result = await DataRepository.instance.porter.worker.pickJob(id, via: PorterChannel.http);
+    _log('pick up job $id: ${result.success ? 'ok' : 'failed: ${result.message}'}');
+    if (result.success) await _saveActiveJob({...job, ...?result.job?.raw, 'status': JobStatus.picked.wire});
+    return result;
+  }
+
+  /// Forgets [activeJob] without telling the server, and stops sharing the
+  /// worker's location for it. For a job the server no longer lets this
+  /// worker act on, e.g. one canceled while the worker was offline (the
+  /// `job-canceled` push is not sent again).
+  static Future<void> dropActiveJob() async {
+    final job = await activeJob;
+    final id = job == null ? null : jobId(job);
+    await _saveActiveJob(null);
+    if (id != null) FlutterBackgroundService().invoke(_evJobDone, {'jobId': id});
+    _log('dropped job $id on this phone');
   }
 
   /// Asks for everything the service needs, from the app's foreground: the
@@ -252,7 +301,6 @@ class JobServiceWorker {
   static Future<WorkerPermissions> goOnline({
     required String venueName,
     LocalizationMode mode = LocalizationMode.bothGPSandBLE,
-    String notificationTitle = 'You are online',
   }) async {
     if (!Platform.isAndroid) throw UnsupportedError('JobServiceWorker runs on Android only');
     final venue = venueName.trim();
@@ -273,7 +321,6 @@ class JobServiceWorker {
       dataConfig: repo.config,
       venueName: venue,
       mode: mode,
-      notificationTitle: notificationTitle,
       beacons: mode == LocalizationMode.onlyGps ? null : await _beacons(repo, venue),
     );
     final prefs = await SharedPreferences.getInstance();
@@ -309,7 +356,7 @@ class JobServiceWorker {
         autoStart: false,
         autoStartOnBoot: false,
         isForegroundMode: true,
-        initialNotificationTitle: config.notificationTitle,
+        initialNotificationTitle: 'You are online',
         initialNotificationContent: 'Waiting for job requests; location is shared only when asked or on a job',
         foregroundServiceNotificationId: _notificationId,
         foregroundServiceTypes: const [
@@ -492,6 +539,47 @@ Future<WorkerConfiguration?> _readConfig() async {
   return WorkerConfiguration.fromJson(Map<String, dynamic>.from(jsonDecode(encoded) as Map));
 }
 
+/// Shows the offer's notification with the places' names.
+Future<void> _showOffer(Map<String, dynamic> alert, String fallbackVenue) async {
+  final places = await _offerPlaces(alert, fallbackVenue);
+  await _notifications?.showOffer(alert, pickup: places.pickup, destination: places.destination);
+}
+
+/// Replaces the job's notification with who canceled it and the trip.
+Future<void> _showCanceled(String jobId, Map<String, dynamic> job, String fallbackVenue) async {
+  final places = await _offerPlaces(job, fallbackVenue);
+  await _notifications?.showResult(
+    jobId,
+    'Job canceled',
+    jobCanceledMessage(job, pickup: places.pickup, destination: places.destination),
+  );
+}
+
+/// A job's places, looked up in the venue's map data (the cached copy, else
+/// the network without storing: the app isolate owns the cache). Nulls,
+/// and the ids show, when that takes over 5 s or fails.
+Future<({JobPlace? pickup, JobPlace? destination})> _offerPlaces(
+  Map<String, dynamic> job,
+  String fallbackVenue,
+) async {
+  try {
+    final venueName = jobVenue(job, fallbackVenue);
+    final venue = DataRepository.instance.venue;
+    final data = venue.cached(VenueData.venueGeoJson, venueName) ??
+        await venue.fetch(VenueData.venueGeoJson, venueName, store: false).timeout(const Duration(seconds: 5));
+    if (data is Map) {
+      final response = Map<String, dynamic>.from(data);
+      return (
+        pickup: JobPlace.fromGeoJson(response, '${job['sourceId']}'),
+        destination: JobPlace.fromGeoJson(response, '${job['destinationId']}'),
+      );
+    }
+  } catch (e) {
+    _log('place names not found: $e');
+  }
+  return (pickup: null, destination: null);
+}
+
 /// Replaces the running session with one for [config] and tells the app.
 Future<void> _startSession(ServiceInstance service, WorkerConfiguration config) async {
   await _session?.stop();
@@ -499,21 +587,24 @@ Future<void> _startSession(ServiceInstance service, WorkerConfiguration config) 
     config,
     onServiceAlert: (alert) {
       service.invoke(_evServiceAlert, alert);
-      unawaited(_notifications?.showOffer(alert));
+      unawaited(_showOffer(alert, config.venueName));
     },
     onLocation: (location) {
       final position = WorkerLocation.fromEngine(location);
       if (position != null) service.invoke(_evLocation, position.toJson());
     },
-    onJobCanceled: (jobId) async {
-      unawaited(_notifications?.showResult(jobId, 'Job canceled', 'The requester canceled job $jobId.'));
+    onJobCanceled: (id, canceled) async {
       final active = await JobServiceWorker.activeJob;
-      if (active?['_id'] == jobId) await _setActiveJob(null);
+      final held = active != null && jobId(active) == id;
+      final job = {if (held) ...active, ...canceled};
+      service.invoke(_evJobCanceled, {'job': job});
+      unawaited(_showCanceled(id, job, config.venueName));
+      if (held) await _setActiveJob(null);
     },
   );
   final active = await JobServiceWorker.activeJob;
-  final activeId = active?['_id'];
-  if (activeId is String) session.resumeJob(activeId);
+  final activeId = active == null ? null : jobId(active);
+  if (activeId != null) session.resumeJob(activeId);
   // Reported before the socket and engine finish starting: those wait on
   // the network and the radios, and the session retries on its own.
   service.invoke(_evStarted, {'venueName': config.venueName});
@@ -525,21 +616,24 @@ Future<void> _startSession(ServiceInstance service, WorkerConfiguration config) 
   }
 }
 
-/// A tap on Accept / Reject in a job-offer notification.
+/// A tap on Accept / Ignore in a job-offer notification, or the same from
+/// the app. Ignore calls no API and shows nothing: the offer just goes away.
 Future<PorterJobResult> _answerJob(String jobId, JobAnswer answer) async {
+  if (answer == JobAnswer.ignore) {
+    _log('job $jobId ignored');
+    await _notifications?.dismiss(jobId);
+    return const PorterJobResult(success: true, message: 'Ignored');
+  }
   final session = _session;
   if (session == null) return const PorterJobResult.failure('You are offline');
   final result = await session.answerJob(jobId, answer);
-  if (answer == JobAnswer.accept && result.success) {
+  if (result.success) {
     await _setActiveJob({'_id': jobId, ...?result.job?.raw});
   }
-  final verb = answer == JobAnswer.accept ? 'accepted' : 'rejected';
   await _notifications?.showResult(
     jobId,
-    result.success ? 'Job $verb' : 'Could not ${answer.name} the job',
-    result.success
-        ? (answer == JobAnswer.accept ? 'Sharing your live location with the requester.' : 'Job $jobId $verb.')
-        : (result.message ?? 'Job $jobId'),
+    result.success ? 'Job accepted' : 'Could not accept the job',
+    result.success ? 'Sharing your live location with the requester.' : (result.message ?? 'Job $jobId'),
   );
   return result;
 }

@@ -36,8 +36,20 @@ class SharedAuthStore implements AuthStore {
     onSaved?.call(_access, _refresh);
   }
 
+  /// Called on sign-out and when a refresh is refused. The server deletes a
+  /// refresh token once used, so when the app and the service refresh at the
+  /// same moment one of them is refused: if the other already saved a new
+  /// pair, that pair is kept instead of signing both out.
   @override
   Future<void> clearTokens() async {
+    final mine = _refresh;
+    await _prefs.reload();
+    final saved = _prefs.getString(_refreshKey);
+    if (saved != null && saved != mine) {
+      _access = _prefs.getString(_accessKey);
+      _refresh = saved;
+      return;
+    }
     _access = null;
     _refresh = null;
     await _prefs.remove(_accessKey);

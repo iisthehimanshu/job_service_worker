@@ -1,19 +1,18 @@
 import 'dart:async';
 
 import 'package:data_repository/data_repository.dart';
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:localization_engine/localization_engine.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../job_notifications.dart';
+import '../job_place.dart';
 import '../job_service_worker.dart';
 import '../worker_readiness.dart';
 import 'active_job_view.dart';
 import 'job_delivered_view.dart';
 import 'job_offer_view.dart';
 import 'job_places.dart';
-import 'job_screens_preview.dart';
 import 'worker_home_parts.dart';
 import 'worker_sign_in_view.dart';
 import 'worker_style.dart';
@@ -32,43 +31,16 @@ import 'worker_style.dart';
 class JobWorkerScreen extends StatefulWidget {
   const JobWorkerScreen({
     super.key,
-    this.venueName,
     this.defaultVenueName,
-    this.mode,
     this.appId = 'cms',
-    this.title = 'Worker',
-    this.signedOutBuilder,
-    this.onSignedOut,
-    this.showPreview = kDebugMode,
   });
 
-  /// The venue the worker works in. Set, the worker can't change it;
-  /// null, home asks for it (prefilled with [defaultVenueName], then the
-  /// worker's last one).
-  final String? venueName;
+  /// Prefills the venue field on home, until the worker has gone online
+  /// somewhere: then their last venue is shown.
   final String? defaultVenueName;
-
-  /// How the worker's position is found. Set, the worker can't change it;
-  /// null, home offers Bluetooth and GPS, Bluetooth only, or GPS only.
-  final LocalizationMode? mode;
 
   /// The `appId` the built-in sign-in sends.
   final String appId;
-
-  /// The name in the home screen's header.
-  final String title;
-
-  /// What to show while nobody is signed in, for an app with its own
-  /// sign-in. Null shows [WorkerSignInView].
-  final WidgetBuilder? signedOutBuilder;
-
-  /// Called after the worker signs out from the home screen's menu (which
-  /// also takes them offline).
-  final VoidCallback? onSignedOut;
-
-  /// Adds "Preview job screens" ([JobScreensPreview]) to the menu. On in
-  /// debug builds.
-  final bool showPreview;
 
   @override
   State<JobWorkerScreen> createState() => _JobWorkerScreenState();
@@ -78,8 +50,8 @@ const _lastVenueKey = 'job_service_worker.lastVenue';
 const _lastModeKey = 'job_service_worker.lastMode';
 
 class _JobWorkerScreenState extends State<JobWorkerScreen> with WidgetsBindingObserver {
-  late final _venue = TextEditingController(text: widget.venueName ?? widget.defaultVenueName ?? '');
-  late LocalizationMode _mode = widget.mode ?? LocalizationMode.bothGPSandBLE;
+  late final _venue = TextEditingController(text: widget.defaultVenueName ?? '');
+  LocalizationMode _mode = LocalizationMode.bothGPSandBLE;
 
   bool _online = false;
   bool _switching = false;
@@ -91,9 +63,10 @@ class _JobWorkerScreenState extends State<JobWorkerScreen> with WidgetsBindingOb
   Map<String, dynamic>? _deliveredJob;
   StreamSubscription<Map<String, dynamic>>? _alerts;
   StreamSubscription<Map<String, dynamic>?>? _activeJobs;
+  StreamSubscription<Map<String, dynamic>>? _cancellations;
   StreamSubscription<void>? _authExpired;
 
-  String get _venueName => widget.venueName ?? _venue.text.trim();
+  String get _venueName => _venue.text.trim();
 
   @override
   void initState() {
@@ -107,6 +80,7 @@ class _JobWorkerScreenState extends State<JobWorkerScreen> with WidgetsBindingOb
         if (j != null) _offer = null;
       });
     });
+    _cancellations = JobServiceWorker.jobCancellations.listen(_onCanceled);
     _authExpired = DataRepository.instance.authExpired.listen((_) {
       if (mounted) setState(() {});
     });
@@ -126,8 +100,8 @@ class _JobWorkerScreenState extends State<JobWorkerScreen> with WidgetsBindingOb
     final mode = LocalizationMode.values.asNameMap()[prefs.getString(_lastModeKey)];
     if (!mounted) return;
     setState(() {
-      if (widget.venueName == null && venue != null && venue.isNotEmpty) _venue.text = venue;
-      if (widget.mode == null && mode != null) _mode = mode;
+      if (venue != null && venue.isNotEmpty) _venue.text = venue;
+      if (mode != null) _mode = mode;
     });
     await _refresh();
   }
@@ -142,8 +116,8 @@ class _JobWorkerScreenState extends State<JobWorkerScreen> with WidgetsBindingOb
     setState(() {
       _online = online;
       if (online && settings != null) {
-        if (widget.venueName == null) _venue.text = settings.venueName;
-        if (widget.mode == null) _mode = settings.mode;
+        _venue.text = settings.venueName;
+        _mode = settings.mode;
       }
       _activeJob = job;
       if (job != null || !online) _offer = null;
@@ -162,11 +136,44 @@ class _JobWorkerScreenState extends State<JobWorkerScreen> with WidgetsBindingOb
     setState(() => _offer = offer);
   }
 
+  /// The requester canceled the job this worker holds: back to home, and
+  /// say who canceled which trip.
+  Future<void> _onCanceled(Map<String, dynamic> job) async {
+    final id = jobId(job);
+    if (!mounted || id == null) return;
+    final wasActive = _activeJob != null && jobId(_activeJob!) == id;
+    setState(() {
+      if (wasActive) _activeJob = null;
+      if (_offer != null && jobId(_offer!) == id) _offer = null;
+    });
+    ({JobPlace? pickup, JobPlace? destination}) places = (pickup: null, destination: null);
+    try {
+      places = await resolveJobPlaces(jobVenue(job, _venueName), job).timeout(const Duration(seconds: 3));
+    } catch (_) {}
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        icon: const Icon(Icons.cancel_outlined, color: WorkerColors.red, size: 36),
+        title: const Text('Job canceled'),
+        content: Text(
+          '${jobCanceledMessage(job, pickup: places.pickup, destination: places.destination)}'
+          '${_online ? ' You can take the next job.' : ''}',
+          style: const TextStyle(fontSize: 16, height: 1.4),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context), child: const Text('OK')),
+        ],
+      ),
+    );
+  }
+
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _alerts?.cancel();
     _activeJobs?.cancel();
+    _cancellations?.cancel();
     _authExpired?.cancel();
     _venue.dispose();
     super.dispose();
@@ -222,7 +229,6 @@ class _JobWorkerScreenState extends State<JobWorkerScreen> with WidgetsBindingOb
       _online = false;
       _offer = null;
     });
-    widget.onSignedOut?.call();
   }
 
   @override
@@ -231,8 +237,7 @@ class _JobWorkerScreenState extends State<JobWorkerScreen> with WidgetsBindingOb
   Widget _screen(BuildContext context) {
     final user = DataRepository.instance.auth.currentUser;
     if (user == null) {
-      return widget.signedOutBuilder?.call(context) ??
-          WorkerSignInView(appId: widget.appId, onSignedIn: () => setState(() {}));
+      return WorkerSignInView(appId: widget.appId, onSignedIn: () => setState(() {}));
     }
 
     final delivered = _deliveredJob;
@@ -252,6 +257,7 @@ class _JobWorkerScreenState extends State<JobWorkerScreen> with WidgetsBindingOb
         job: job,
         venueName: _venueName,
         onGoOnline: _goOnline,
+        onRemoved: () => setState(() => _activeJob = null),
         onCompleted: (j) => setState(() {
           _activeJob = null;
           _deliveredJob = j;
@@ -281,8 +287,6 @@ class _JobWorkerScreenState extends State<JobWorkerScreen> with WidgetsBindingOb
 
   Widget _home(BuildContext context, SignedInUser user) {
     final text = Theme.of(context).textTheme;
-    final askVenue = widget.venueName == null;
-    final askMode = widget.mode == null;
     return Scaffold(
       body: SafeArea(
         child: ListView(
@@ -301,33 +305,29 @@ class _JobWorkerScreenState extends State<JobWorkerScreen> with WidgetsBindingOb
                 await _checkReadiness();
               },
             ),
-            if (!_online && (askVenue || askMode)) ...[
+            if (!_online) ...[
               const SizedBox(height: 24),
               Text('Where you work', style: text.titleMedium),
-              if (askVenue) ...[
-                const SizedBox(height: 10),
-                TextField(
-                  controller: _venue,
-                  decoration: const InputDecoration(labelText: 'Venue'),
-                  onChanged: (_) => setState(() {}),
-                ),
-              ],
-              if (askMode) ...[
-                const SizedBox(height: 12),
-                DropdownButtonFormField<LocalizationMode>(
-                  initialValue: _mode,
-                  decoration: const InputDecoration(labelText: 'Find my position with'),
-                  items: const [
-                    DropdownMenuItem(value: LocalizationMode.bothGPSandBLE, child: Text('Bluetooth and GPS')),
-                    DropdownMenuItem(value: LocalizationMode.onlyBle, child: Text('Bluetooth only')),
-                    DropdownMenuItem(value: LocalizationMode.onlyGps, child: Text('GPS only')),
-                  ],
-                  onChanged: (m) {
-                    setState(() => _mode = m ?? _mode);
-                    _checkReadiness();
-                  },
-                ),
-              ],
+              const SizedBox(height: 10),
+              TextField(
+                controller: _venue,
+                decoration: const InputDecoration(labelText: 'Venue'),
+                onChanged: (_) => setState(() {}),
+              ),
+              const SizedBox(height: 12),
+              DropdownButtonFormField<LocalizationMode>(
+                initialValue: _mode,
+                decoration: const InputDecoration(labelText: 'Find my position with'),
+                items: const [
+                  DropdownMenuItem(value: LocalizationMode.bothGPSandBLE, child: Text('Bluetooth and GPS')),
+                  DropdownMenuItem(value: LocalizationMode.onlyBle, child: Text('Bluetooth only')),
+                  DropdownMenuItem(value: LocalizationMode.onlyGps, child: Text('GPS only')),
+                ],
+                onChanged: (m) {
+                  setState(() => _mode = m ?? _mode);
+                  _checkReadiness();
+                },
+              ),
             ],
             if (_message != null)
               Padding(
@@ -361,7 +361,7 @@ class _JobWorkerScreenState extends State<JobWorkerScreen> with WidgetsBindingOb
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text(widget.title, style: text.titleMedium),
+              Text('Worker', style: text.titleMedium),
               Text('${user.userId} · $host', style: text.bodySmall, overflow: TextOverflow.ellipsis),
             ],
           ),
@@ -378,21 +378,6 @@ class _JobWorkerScreenState extends State<JobWorkerScreen> with WidgetsBindingOb
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    if (widget.showPreview)
-                      ListTile(
-                        leading: const Icon(Icons.preview_outlined),
-                        title: const Text('Preview job screens'),
-                        subtitle: const Text('With a made-up job'),
-                        onTap: () {
-                          Navigator.pop(sheet);
-                          Navigator.push(
-                            context,
-                            MaterialPageRoute<void>(
-                              builder: (_) => Theme(data: theme, child: JobScreensPreview(venueName: _venueName)),
-                            ),
-                          );
-                        },
-                      ),
                     ListTile(
                       leading: const Icon(Icons.logout),
                       title: const Text('Sign out'),

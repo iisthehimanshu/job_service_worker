@@ -14,7 +14,6 @@ abstract final class WorkerColors {
   static const greenText = Color(0xFF0B6B45);
   static const greenTint = Color(0xFFE2F1E9);
   static const amber = Color(0xFFFFB61E);
-  static const amberTint = Color(0xFFFFF1D2);
   static const red = Color(0xFFB3261E);
   static const you = Color(0xFF1A73E8);
 

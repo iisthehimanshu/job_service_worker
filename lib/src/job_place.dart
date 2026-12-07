@@ -31,40 +31,6 @@ class JobPlace {
     }
   }
 
-  /// Every named place in [venueName]'s map data, by the id a job uses for
-  /// it: a room's polygon id, named by the point that labels it. Empty when
-  /// the data can't be loaded.
-  static Future<List<JobPlace>> all(String venueName) async {
-    try {
-      await ensureMapPackage(venueName);
-      final features = (await UnifiedMapViewPackage.getVenueGeoJson(venueName))?['data'];
-      if (features is! List) return const [];
-      final labels = <String, Map>{};
-      final polygons = <Map>[];
-      for (final f in features) {
-        if (f is! Map) continue;
-        final props = f['properties'] is Map ? f['properties'] as Map : const {};
-        final type = f['geometry'] is Map ? (f['geometry'] as Map)['type'] : null;
-        if (type == 'Point') {
-          final poly = props['polyId']?.toString();
-          if (poly != null) labels.putIfAbsent(poly, () => f);
-        } else if (f['id'] != null) {
-          polygons.add(f);
-        }
-      }
-      return [
-        for (final polygon in polygons)
-          if (fromGeoJson({
-                'data': [polygon, ?labels['${polygon['id']}']],
-              }, '${polygon['id']}')
-              case final place? when place.name != place.id)
-            place,
-      ];
-    } catch (_) {
-      return const [];
-    }
-  }
-
   /// Finds [id] among the features of a venue GeoJSON response
   /// (`{data: [feature, ...]}`). A room is a polygon, and its name and
   /// marker usually sit on a point feature that names the polygon in

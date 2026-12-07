@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../job_person.dart';
 import '../job_place.dart';
 import 'worker_style.dart';
 
@@ -21,6 +22,17 @@ Future<({JobPlace? pickup, JobPlace? destination})> resolveJobPlaces(
 String jobVenue(Map<String, dynamic> job, String fallback) {
   final v = job['venueName'];
   return v is String && v.isNotEmpty ? v : fallback;
+}
+
+/// "Asha Verma canceled the job from Admin Section to Cabin 5.": what the
+/// worker is told when the requester cancels. Ids stand in for places that
+/// weren't found; "The requester" for a requester without a name.
+String jobCanceledMessage(Map<String, dynamic> job, {JobPlace? pickup, JobPlace? destination}) {
+  final requester = JobPerson.requesterOf(job)?.displayName ?? 'The requester';
+  final from = pickup?.name ?? job['sourceId']?.toString();
+  final to = destination?.name ?? job['destinationId']?.toString();
+  final trip = [if (from != null) 'from $from', if (to != null) 'to $to'].join(' ');
+  return '$requester canceled the job${trip.isEmpty ? '' : ' $trip'}.';
 }
 
 /// A job's id as the server sent it.
@@ -50,7 +62,6 @@ class PlaceLine extends StatelessWidget {
     this.dark = false,
     this.large = false,
     this.caption,
-    this.trailing,
   });
 
   final bool delivery;
@@ -62,7 +73,6 @@ class PlaceLine extends StatelessWidget {
 
   /// Small text above the name, e.g. "Pick up from".
   final String? caption;
-  final Widget? trailing;
 
   @override
   Widget build(BuildContext context) {
@@ -105,7 +115,6 @@ class PlaceLine extends StatelessWidget {
             ],
           ),
         ),
-        ?trailing,
       ],
     );
   }

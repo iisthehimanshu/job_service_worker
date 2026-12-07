@@ -11,8 +11,8 @@ import 'person_card.dart';
 import 'worker_style.dart';
 
 /// A job offer, full screen: what it is, where to pick up and deliver, and
-/// Accept / Decline. Answers through [JobServiceWorker.answerJob], so the
-/// worker must be online.
+/// Accept / Ignore. Accepts through [JobServiceWorker.answerJob], so the
+/// worker must be online; Ignore calls no API and just closes the offer.
 class JobOfferView extends StatefulWidget {
   const JobOfferView({super.key, required this.offer, required this.venueName, required this.onAnswered});
 
@@ -23,9 +23,8 @@ class JobOfferView extends StatefulWidget {
   /// The venue to look the places up in when the offer doesn't name one.
   final String venueName;
 
-  /// Called after the server took the answer, and after a decline that
-  /// failed (the offer is gone either way). A failed accept stays on screen
-  /// with the reason.
+  /// Called after the server took an accept, or at once on Ignore. A failed
+  /// accept stays on screen with the reason.
   final void Function(JobAnswer answer, PorterJobResult result) onAnswered;
 
   @override
@@ -67,7 +66,7 @@ class _JobOfferViewState extends State<JobOfferView> {
     final result = await JobServiceWorker.answerJob(id, answer);
     if (!mounted) return;
     setState(() => _answering = null);
-    if (result.success || answer == JobAnswer.reject) {
+    if (result.success) {
       widget.onAnswered(answer, result);
     } else {
       setState(() => _error = result.message ?? 'Could not accept the job');
@@ -168,12 +167,11 @@ class _JobOfferViewState extends State<JobOfferView> {
                 ),
                 const SizedBox(height: 12),
                 WorkerButton(
-                  label: 'Decline',
+                  label: 'Ignore',
                   filled: false,
                   color: WorkerColors.nightMuted,
                   foreground: Colors.white,
-                  busy: _answering == JobAnswer.reject,
-                  onPressed: busy ? null : () => _answer(JobAnswer.reject),
+                  onPressed: busy ? null : () => _answer(JobAnswer.ignore),
                 ),
               ],
             ),

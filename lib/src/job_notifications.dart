@@ -5,10 +5,15 @@ import 'dart:ui';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 
-/// What the worker tapped on a job offer.
-enum JobAnswer { accept, reject }
+import 'job_place.dart';
+import 'ui/job_places.dart' show jobId, jobTypeLabel;
 
-/// Heads-up notifications for job offers, with Accept / Reject buttons, and
+/// What the worker tapped on a job offer. [ignore] calls no API: the offer
+/// is only dismissed on this phone, and the server still sees it as
+/// unanswered.
+enum JobAnswer { accept, ignore }
+
+/// Heads-up notifications for job offers, with Accept / Ignore buttons, and
 /// for the result of the answer.
 ///
 /// Lives in the service isolate. The buttons don't open the app: Android
@@ -22,7 +27,7 @@ class JobNotifications {
   static const _channelId = 'job_service_worker.jobs';
   static const _channelName = 'Job requests';
   static const _accept = 'accept';
-  static const _reject = 'reject';
+  static const _ignore = 'ignore';
 
   final FlutterLocalNotificationsPlugin _plugin;
   final ReceivePort _port;
@@ -41,7 +46,7 @@ class JobNotifications {
       final jobId = message['jobId'];
       final answer = switch (message['actionId']) {
         _accept => JobAnswer.accept,
-        _reject => JobAnswer.reject,
+        _ignore => JobAnswer.ignore,
         _ => null,
       };
       if (jobId is String && answer != null) onAnswer(jobId, answer);
@@ -61,7 +66,7 @@ class JobNotifications {
         ?.createNotificationChannel(const AndroidNotificationChannel(
           _channelId,
           _channelName,
-          description: 'New jobs offered to you, to accept or reject',
+          description: 'New jobs offered to you, to accept or ignore',
           importance: Importance.max,
         ));
     return JobNotifications._(plugin, port);
@@ -70,21 +75,24 @@ class JobNotifications {
   static int _idFor(String jobId) => jobId.hashCode & 0x3fffffff;
 
   /// Shows [alert] (a `service-alert-<userId>` payload) with Accept and
-  /// Reject.
-  Future<void> showOffer(Map<String, dynamic> alert) async {
-    final jobId = '${alert['_id'] ?? alert['id'] ?? ''}';
-    if (jobId.isEmpty) return;
-    final jobType = '${alert['jobType'] ?? 'Job'}';
+  /// Ignore. [pickup] and [destination] name the places; without them the
+  /// ids show.
+  Future<void> showOffer(Map<String, dynamic> alert, {JobPlace? pickup, JobPlace? destination}) async {
+    final id = jobId(alert);
+    if (id == null || id.isEmpty) return;
+    final jobType = jobTypeLabel(alert);
+    String place(JobPlace? p, Object? id) =>
+        p == null ? '${id ?? '-'}' : [p.name, ?p.floorLabel].join(' · ');
     final lines = [
-      'Venue: ${alert['venueName'] ?? '-'}',
-      'Source: ${alert['sourceId'] ?? '-'}',
-      'Destination: ${alert['destinationId'] ?? '-'}',
+      'Pick up: ${place(pickup, alert['sourceId'])}',
+      'Deliver to: ${place(destination, alert['destinationId'])}',
+      if (alert['venueName'] != null) 'Venue: ${alert['venueName']}',
     ];
     await _plugin.show(
-      id: _idFor(jobId),
+      id: _idFor(id),
       title: 'New job request: $jobType',
       body: lines.join('\n'),
-      payload: jobId,
+      payload: id,
       notificationDetails: NotificationDetails(
         android: AndroidNotificationDetails(
           _channelId,
@@ -98,12 +106,12 @@ class JobNotifications {
           ticker: 'New job request',
           actions: const [
             AndroidNotificationAction(_accept, 'Accept', cancelNotification: true),
-            AndroidNotificationAction(_reject, 'Reject', cancelNotification: true),
+            AndroidNotificationAction(_ignore, 'Ignore', cancelNotification: true),
           ],
         ),
       ),
     );
-    _log('job offer $jobId shown');
+    _log('job offer $id shown');
   }
 
   /// Replaces the offer for [jobId] with [title] / [body], without buttons.
@@ -120,6 +128,10 @@ class JobNotifications {
           ),
         ),
       );
+
+  /// Removes the offer for [jobId], e.g. after the worker ignored it in the
+  /// app.
+  Future<void> dismiss(String jobId) => _plugin.cancel(id: _idFor(jobId));
 
   Future<void> close() async {
     IsolateNameServer.removePortNameMapping(_portName);

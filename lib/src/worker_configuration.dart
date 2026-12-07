@@ -8,7 +8,6 @@ class WorkerConfiguration {
     required this.dataConfig,
     required this.venueName,
     required this.mode,
-    required this.notificationTitle,
     this.beacons,
   });
 
@@ -21,9 +20,6 @@ class WorkerConfiguration {
 
   final LocalizationMode mode;
 
-  /// Title of the foreground-service notification.
-  final String notificationTitle;
-
   /// The venue's beacons as the backend sent them, loaded in the main
   /// isolate: the background one must not open the main isolate's cache.
   /// Null when [mode] doesn't scan BLE.
@@ -33,7 +29,6 @@ class WorkerConfiguration {
         'dataConfig': dataConfig.toJson(),
         'venueName': venueName,
         'mode': mode.name,
-        'notificationTitle': notificationTitle,
         'beacons': beacons,
       };
 
@@ -43,7 +38,6 @@ class WorkerConfiguration {
       dataConfig: DataConfig.fromJson(Map<String, dynamic>.from(json['dataConfig'] as Map)),
       venueName: json['venueName'] as String,
       mode: LocalizationMode.values.byName(json['mode'] as String),
-      notificationTitle: json['notificationTitle'] as String? ?? 'Sharing your location',
       beacons: beacons is List ? [for (final b in beacons) Map<String, dynamic>.from(b as Map)] : null,
     );
   }

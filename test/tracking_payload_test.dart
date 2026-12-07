@@ -28,6 +28,16 @@ void main() {
     expect(p['pts']['gp'], [null, null, 285, 7725, 0, 2]);
   });
 
+  test('a coordinate under 10 keeps its leading zero, as a string', () {
+    final p = buildTrackingPayload(
+      userId: 'u1',
+      venueName: 'v',
+      location: {'beaconLocation': null, 'gpsLocation': {'latitude': 8.5241, 'longitude': 76.9366}},
+    )!;
+    // The server puts the dot back after two digits: "085241" → 08.5241.
+    expect(p['pts']['gp'], [null, null, '085241', 769366, 0, 2]);
+  });
+
   test('no fix: nothing to send', () {
     expect(
       buildTrackingPayload(userId: 'u1', venueName: 'v', location: {'beaconLocation': null, 'gpsLocation': null}),

@@ -1,5 +1,8 @@
-# Local localization_engine until its reportTracking switch is pushed to
-# the bridge branch. Delete this file after that.
+# Local packages until their changes are pushed: localization_engine's
+# reportTracking switch (bridge branch) and Data_Repository's
+# routing.masterPath3d (main). Delete this file after that.
 dependency_overrides:
   localization_engine:
     path: ../localization_engine
+  data_repository:
+    path: ../Data_Repository

@@ -27,9 +27,6 @@ class JobPerson {
   /// The requester of a job map as the server sent it.
   static JobPerson? requesterOf(Map<String, dynamic> job) => fromJson(job['requestedBy']);
 
-  /// The worker a job map is assigned to.
-  static JobPerson? workerOf(Map<String, dynamic> job) => fromJson(job['assignedTo']);
-
   /// [name], else the part of [email] before the @, else null.
   String? get displayName => name ?? email?.split('@').first;
 
