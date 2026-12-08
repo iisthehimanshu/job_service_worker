@@ -7,7 +7,7 @@ buildscript {
         mavenCentral()
     }
     dependencies {
-        classpath("com.android.tools.build:gradle:8.1.0")
+        classpath("com.android.tools.build:gradle:9.0.1")
     }
 }
 
@@ -22,7 +22,7 @@ apply plugin: "com.android.library"
 
 android {
     namespace = "com.iwayplus.job_service_worker"
-    compileSdk = 35
+    compileSdk = 36
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_11
