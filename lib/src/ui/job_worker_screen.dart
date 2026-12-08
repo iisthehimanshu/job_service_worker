@@ -12,6 +12,7 @@ import '../worker_readiness.dart';
 import 'active_job_view.dart';
 import 'job_delivered_view.dart';
 import 'job_offer_view.dart';
+import 'job_queue_view.dart';
 import 'job_places.dart';
 import 'worker_home_parts.dart';
 import 'worker_sign_in_view.dart';
@@ -58,12 +59,17 @@ class _JobWorkerScreenState extends State<JobWorkerScreen> with WidgetsBindingOb
   String? _message;
   WorkerReadiness? _readiness;
 
-  Map<String, dynamic>? _offer;
+  /// Offers waiting for an answer, oldest first; the first one is on screen.
+  final _offers = <Map<String, dynamic>>[];
+
+  /// The list of every waiting offer is open (see [JobQueueView]).
+  bool _showQueue = false;
   Map<String, dynamic>? _activeJob;
   Map<String, dynamic>? _deliveredJob;
   StreamSubscription<Map<String, dynamic>>? _alerts;
   StreamSubscription<Map<String, dynamic>?>? _activeJobs;
   StreamSubscription<Map<String, dynamic>>? _cancellations;
+  StreamSubscription<String>? _taken;
   StreamSubscription<void>? _authExpired;
 
   String get _venueName => _venue.text.trim();
@@ -77,10 +83,11 @@ class _JobWorkerScreenState extends State<JobWorkerScreen> with WidgetsBindingOb
       if (!mounted) return;
       setState(() {
         _activeJob = j;
-        if (j != null) _offer = null;
+        if (j != null) _clearOffers();
       });
     });
     _cancellations = JobServiceWorker.jobCancellations.listen(_onCanceled);
+    _taken = JobServiceWorker.jobsTaken.listen(_onTaken);
     _authExpired = DataRepository.instance.authExpired.listen((_) {
       if (mounted) setState(() {});
     });
@@ -120,7 +127,7 @@ class _JobWorkerScreenState extends State<JobWorkerScreen> with WidgetsBindingOb
         _mode = settings.mode;
       }
       _activeJob = job;
-      if (job != null || !online) _offer = null;
+      if (job != null || !online) _clearOffers();
     });
     await _checkReadiness();
   }
@@ -130,10 +137,44 @@ class _JobWorkerScreenState extends State<JobWorkerScreen> with WidgetsBindingOb
     if (mounted) setState(() => _readiness = r);
   }
 
+  /// Queues an offer behind the ones already waiting. One job at a time:
+  /// none are kept while a job is accepted.
   void _onOffer(Map<String, dynamic> offer) {
-    // One job at a time: offers wait while one is accepted.
-    if (!mounted || !_online || _activeJob != null) return;
-    setState(() => _offer = offer);
+    final id = jobId(offer);
+    if (!mounted || !_online || _activeJob != null || id == null) return;
+    if (_offers.any((o) => jobId(o) == id)) return; // sent again at a wider search step
+    setState(() => _offers.add(offer));
+  }
+
+  /// Takes job [id] out of the queue; true when it was the one on screen.
+  bool _dropOffer(String id) {
+    final shown = _offers.isNotEmpty && jobId(_offers.first) == id;
+    _offers.removeWhere((o) => jobId(o) == id);
+    if (_offers.isEmpty) _showQueue = false;
+    return shown;
+  }
+
+  /// Empties the queue and removes the offers' notifications, so none can be
+  /// accepted from there. The held job's notification stays.
+  void _clearOffers() {
+    final held = _activeJob == null ? null : jobId(_activeJob!);
+    for (final o in _offers) {
+      final id = jobId(o);
+      if (id != null && id != held) unawaited(JobServiceWorker.answerJob(id, JobAnswer.ignore));
+    }
+    _offers.clear();
+    _showQueue = false;
+  }
+
+  /// Another worker accepted job [id]: it leaves the queue, and the next
+  /// offer shows if it was on screen.
+  void _onTaken(String id) {
+    if (!mounted) return;
+    late final bool shown;
+    setState(() => shown = _dropOffer(id));
+    if (!shown) return;
+    ScaffoldMessenger.maybeOf(context)
+        ?.showSnackBar(const SnackBar(content: Text('Another porter accepted this job.')));
   }
 
   /// The requester canceled the job this worker holds: back to home, and
@@ -142,10 +183,13 @@ class _JobWorkerScreenState extends State<JobWorkerScreen> with WidgetsBindingOb
     final id = jobId(job);
     if (!mounted || id == null) return;
     final wasActive = _activeJob != null && jobId(_activeJob!) == id;
+    late final bool shown;
     setState(() {
       if (wasActive) _activeJob = null;
-      if (_offer != null && jobId(_offer!) == id) _offer = null;
+      shown = _dropOffer(id);
     });
+    // A queued offer the worker never saw just goes.
+    if (!wasActive && !shown) return;
     ({JobPlace? pickup, JobPlace? destination}) places = (pickup: null, destination: null);
     try {
       places = await resolveJobPlaces(jobVenue(job, _venueName), job).timeout(const Duration(seconds: 3));
@@ -174,6 +218,7 @@ class _JobWorkerScreenState extends State<JobWorkerScreen> with WidgetsBindingOb
     _alerts?.cancel();
     _activeJobs?.cancel();
     _cancellations?.cancel();
+    _taken?.cancel();
     _authExpired?.cancel();
     _venue.dispose();
     super.dispose();
@@ -213,7 +258,7 @@ class _JobWorkerScreenState extends State<JobWorkerScreen> with WidgetsBindingOb
     try {
       await JobServiceWorker.goOffline();
       _online = false;
-      _offer = null;
+      _clearOffers();
     } catch (e) {
       _message = 'Still online: $e';
     } finally {
@@ -227,7 +272,7 @@ class _JobWorkerScreenState extends State<JobWorkerScreen> with WidgetsBindingOb
     if (!mounted) return;
     setState(() {
       _online = false;
-      _offer = null;
+      _clearOffers();
     });
   }
 
@@ -265,15 +310,34 @@ class _JobWorkerScreenState extends State<JobWorkerScreen> with WidgetsBindingOb
       );
     }
 
-    final offer = _offer;
+    if (_showQueue && _offers.isNotEmpty) {
+      return JobQueueView(
+        offers: List.of(_offers),
+        venueName: _venueName,
+        // The picked offer goes first and shows, with a fresh countdown.
+        onPick: (o) => setState(() {
+          _offers
+            ..remove(o)
+            ..insert(0, o);
+          _showQueue = false;
+        }),
+        onClose: () => setState(() => _showQueue = false),
+      );
+    }
+
+    final offer = _offers.firstOrNull;
     if (offer != null) {
       return JobOfferView(
         key: ValueKey(jobId(offer)),
         offer: offer,
         venueName: _venueName,
+        queued: _offers.length - 1,
+        onShowQueue: () => setState(() => _showQueue = true),
         onAnswered: (answer, result) async {
-          setState(() => _offer = null);
+          // Ignore: the next queued offer shows at once.
+          setState(() => _offers.remove(offer));
           if (answer == JobAnswer.accept) {
+            setState(_clearOffers);
             // The service saved it; activeJobChanges may have said so already.
             final j = await JobServiceWorker.activeJob;
             if (mounted && j != null) setState(() => _activeJob = j);

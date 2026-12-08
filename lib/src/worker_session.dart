@@ -24,7 +24,7 @@ import 'worker_configuration.dart';
 /// Runs in the foreground-service isolate (see `jobServiceWorkerOnStart`).
 /// `DataRepository.init` must have completed there, with a signed-in user.
 class WorkerSession {
-  WorkerSession(this.config, {this.onServiceAlert, this.onJobCanceled, this.onLocation});
+  WorkerSession(this.config, {this.onServiceAlert, this.onJobCanceled, this.onJobTaken, this.onLocation});
 
   final WorkerConfiguration config;
 
@@ -34,6 +34,10 @@ class WorkerSession {
   /// The requester canceled a job this worker held: its id, and the job as
   /// the server sent it (`requestedBy` filled in).
   final void Function(String jobId, Map<String, dynamic> job)? onJobCanceled;
+
+  /// Another worker accepted a job offered to this one
+  /// (`job-already-assigned-<userId>`): its id.
+  final void Function(String jobId)? onJobTaken;
 
   /// Called with every engine location that has a beacon or GPS fix, while
   /// scanning runs (for a job or a "Send location").
@@ -94,6 +98,10 @@ class WorkerSession {
       ..add(porter.socket.events(PorterEvents.locationAsked(config.venueName)).listen(_onLocationAsked))
       ..add(porter.worker.serviceAlerts.listen(_onServiceAlert))
       ..add(porter.worker.jobCanceled.listen(_onJobCanceled))
+      ..add(porter.worker.jobsTaken.listen((id) {
+        _log('job $id taken by another worker');
+        onJobTaken?.call(id);
+      }))
       ..add(repo.authExpired.listen((_) {
         // A refused refresh can be the app having refreshed first; then the
         // store kept the app's new tokens and this worker is still signed in.

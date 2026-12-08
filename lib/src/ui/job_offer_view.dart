@@ -13,8 +13,16 @@ import 'worker_style.dart';
 /// A job offer, full screen: what it is, where to pick up and deliver, and
 /// Accept / Ignore. Accepts through [JobServiceWorker.answerJob], so the
 /// worker must be online; Ignore calls no API and just closes the offer.
+/// Ignore fills up over [ignoreAfter] and then ignores the offer on its own.
 class JobOfferView extends StatefulWidget {
-  const JobOfferView({super.key, required this.offer, required this.venueName, required this.onAnswered});
+  const JobOfferView({
+    super.key,
+    required this.offer,
+    required this.venueName,
+    required this.onAnswered,
+    this.queued = 0,
+    this.onShowQueue,
+  });
 
   /// The offer as the server sent it (a [JobServiceWorker.serviceAlerts]
   /// event).
@@ -27,11 +35,25 @@ class JobOfferView extends StatefulWidget {
   /// accept stays on screen with the reason.
   final void Function(JobAnswer answer, PorterJobResult result) onAnswered;
 
+  /// How many more offers wait behind this one.
+  final int queued;
+
+  /// Opens the list of every waiting offer, from the "more waiting" chip.
+  final VoidCallback? onShowQueue;
+
+  /// How long the offer stays up before it is ignored on its own.
+  static const ignoreAfter = Duration(seconds: 100);
+
   @override
   State<JobOfferView> createState() => _JobOfferViewState();
 }
 
-class _JobOfferViewState extends State<JobOfferView> {
+class _JobOfferViewState extends State<JobOfferView> with SingleTickerProviderStateMixin {
+  late final _countdown = AnimationController(vsync: this, duration: JobOfferView.ignoreAfter)
+    ..addStatusListener((status) {
+      if (status == AnimationStatus.completed && _answering == null) _answer(JobAnswer.ignore);
+    })
+    ..forward();
   JobPlace? _pickup;
   JobPlace? _destination;
   bool _loading = true;
@@ -53,12 +75,20 @@ class _JobOfferViewState extends State<JobOfferView> {
     });
   }
 
+  @override
+  void dispose() {
+    _countdown.dispose();
+    super.dispose();
+  }
+
   Future<void> _answer(JobAnswer answer) async {
     final id = jobId(widget.offer);
     if (id == null) {
       setState(() => _error = 'This offer has no job id');
       return;
     }
+    // The countdown waits while an accept is on its way, and goes on if it fails.
+    if (answer == JobAnswer.accept) _countdown.stop();
     setState(() {
       _answering = answer;
       _error = null;
@@ -70,6 +100,7 @@ class _JobOfferViewState extends State<JobOfferView> {
       widget.onAnswered(answer, result);
     } else {
       setState(() => _error = result.message ?? 'Could not accept the job');
+      _countdown.forward();
     }
   }
 
@@ -86,12 +117,51 @@ class _JobOfferViewState extends State<JobOfferView> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
-                  decoration: BoxDecoration(color: WorkerColors.amber, borderRadius: BorderRadius.circular(20)),
-                  child: Text(
-                    jobTypeLabel(widget.offer),
-                    style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700, color: WorkerColors.ink),
+                // Type on the left, the waiting chip on the right; stacked when they don't fit.
+                SizedBox(
+                  width: double.infinity,
+                  child: Wrap(
+                    alignment: WrapAlignment.spaceBetween,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+                        decoration: BoxDecoration(color: WorkerColors.amber, borderRadius: BorderRadius.circular(20)),
+                        child: Text(
+                          jobTypeLabel(widget.offer),
+                          style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700, color: WorkerColors.ink),
+                        ),
+                      ),
+                      if (widget.queued > 0)
+                        Material(
+                          color: WorkerColors.nightCard,
+                          borderRadius: BorderRadius.circular(20),
+                          child: InkWell(
+                            onTap: widget.onShowQueue,
+                            borderRadius: BorderRadius.circular(20),
+                            child: Padding(
+                              padding: const EdgeInsets.fromLTRB(14, 7, 8, 7),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(
+                                    '+${widget.queued} more waiting',
+                                    style: const TextStyle(
+                                      fontSize: 14,
+                                      fontWeight: FontWeight.w700,
+                                      color: Colors.white,
+                                    ),
+                                  ),
+                                  if (widget.onShowQueue != null)
+                                    const Icon(Icons.chevron_right, size: 20, color: WorkerColors.nightMuted),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
                   ),
                 ),
                 const SizedBox(height: 20),
@@ -166,12 +236,30 @@ class _JobOfferViewState extends State<JobOfferView> {
                   onPressed: busy ? null : () => _answer(JobAnswer.accept),
                 ),
                 const SizedBox(height: 12),
-                WorkerButton(
-                  label: 'Ignore',
-                  filled: false,
-                  color: WorkerColors.nightMuted,
-                  foreground: Colors.white,
-                  onPressed: busy ? null : () => _answer(JobAnswer.ignore),
+                Stack(
+                  children: [
+                    // Fills left to right until the offer is ignored on its own.
+                    Positioned.fill(
+                      child: ClipRRect(
+                        borderRadius: BorderRadius.circular(32),
+                        child: AnimatedBuilder(
+                          animation: _countdown,
+                          builder: (context, _) => FractionallySizedBox(
+                            alignment: Alignment.centerLeft,
+                            widthFactor: _countdown.value,
+                            child: ColoredBox(color: WorkerColors.nightMuted.withValues(alpha: 0.45)),
+                          ),
+                        ),
+                      ),
+                    ),
+                    WorkerButton(
+                      label: 'Ignore',
+                      filled: false,
+                      color: WorkerColors.nightMuted,
+                      foreground: Colors.white,
+                      onPressed: busy ? null : () => _answer(JobAnswer.ignore),
+                    ),
+                  ],
                 ),
               ],
             ),

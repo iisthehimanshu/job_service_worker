@@ -19,8 +19,8 @@ import 'worker_style.dart';
 /// worker's live position and the two places pinned; a sheet at the bottom
 /// says where to go next. The worker heads for the pick-up first along the
 /// path from their position (Data_Repository's `routing.masterPath3d`),
-/// taps "Picked up", follows the path from the pick-up to the delivery, and
-/// taps "Delivered" ([JobServiceWorker.completeJob]).
+/// taps "Picked up", follows the path from their position to the delivery,
+/// and taps "Delivered" ([JobServiceWorker.completeJob]).
 ///
 /// "Picked up" marks the job `PICKED` on the server
 /// ([JobServiceWorker.pickUpJob]), which tells the requester; a job that
@@ -82,11 +82,10 @@ class _ActiveJobViewState extends State<ActiveJobView> with WidgetsBindingObserv
   String? _routeStatus;
   WorkerLocation? _latest;
 
-  /// Where the path to the pick-up starts, and when it was asked for: it is
-  /// asked again once the worker moves away from there.
+  /// Where the path starts, and when it was asked for: it is asked again
+  /// once the worker moves away from there.
   WorkerLocation? _routeFrom;
   DateTime? _routeAt;
-  bool _deliveryRouted = false;
   int _routeRequest = 0;
 
   final _sheetKey = GlobalKey();
@@ -131,7 +130,8 @@ class _ActiveJobViewState extends State<ActiveJobView> with WidgetsBindingObserv
       _route = const [];
       _routeStatus = null;
       _routeFrom = null;
-      _deliveryRouted = false;
+      _routeAt = null;
+      _routeRequest++;
     });
     _updateRoute();
   }
@@ -139,26 +139,15 @@ class _ActiveJobViewState extends State<ActiveJobView> with WidgetsBindingObserv
   static PathPoint _point(JobPlace p) =>
       PathPoint(latitude: p.location.latitude, longitude: p.location.longitude, level: p.floor ?? 0);
 
-  /// Asks for the path when there's a new reason to: heading for the
-  /// pick-up, from the worker's position (again after they moved 15 m or
-  /// changed floor, at most every 10 s); heading for the delivery, once,
-  /// from the pick-up.
+  /// Asks for the path from the worker's position to the place they're
+  /// heading for (the pick-up, then the delivery): again after they moved
+  /// 15 m or changed floor, at most every 10 s.
   void _updateRoute() {
     if (!mounted || _loadingPlaces) return;
-    if (_target == JobTarget.delivery) {
-      final from = _pickup, to = _destination;
-      if (_deliveryRouted) return;
-      if (from == null || to == null) {
-        setState(() => _routeStatus = 'No path: a place is missing from the map');
-        return;
-      }
-      _deliveryRouted = true;
-      _fetchRoute(_point(from), _point(to));
-      return;
-    }
-    final to = _pickup;
+    final delivery = _target == JobTarget.delivery;
+    final to = delivery ? _destination : _pickup;
     if (to == null) {
-      setState(() => _routeStatus = 'No path: the pick-up is missing from the map');
+      setState(() => _routeStatus = 'No path: the ${delivery ? 'delivery' : 'pick-up'} is missing from the map');
       return;
     }
     final at = _latest;
@@ -191,8 +180,8 @@ class _ActiveJobViewState extends State<ActiveJobView> with WidgetsBindingObserv
         _routeStatus = 'No path found${result.message == null ? '' : ': ${result.message}'}';
       }
     });
-    // A failed path to the delivery can be asked for again.
-    if (!result.success && _target == JobTarget.delivery) _deliveryRouted = false;
+    // Asked again on the next position once due, even without moving.
+    if (!result.success) _routeFrom = null;
   }
 
   static double _metres(WorkerLocation a, WorkerLocation b) {
