@@ -49,8 +49,9 @@ const _evServiceAlert = 'job_service_worker.serviceAlert';
 /// `{job: {...}}`, sent before the active job is cleared.
 const _evJobCanceled = 'job_service_worker.jobCanceled';
 
-/// Service → app: another worker accepted an offered job; `{jobId}`.
-const _evJobTaken = 'job_service_worker.jobTaken';
+/// Service → app: an offered job was accepted by another worker or
+/// canceled; `{jobId, status}` with the server's status (`ASSIGNED`, ...).
+const _evJobStatusChange = 'job_service_worker.jobStatusChange';
 
 /// Service → app: the accepted job changed; `{job: {...}}` or `{job: null}`.
 const _evActiveJob = 'job_service_worker.activeJob';
@@ -164,14 +165,14 @@ class JobServiceWorker {
       .where((data) => data?['job'] is Map)
       .map((data) => Map<String, dynamic>.from(data!['job'] as Map));
 
-  /// Ids of offered jobs another worker accepted (`job-already-assigned`),
-  /// so their offer can be dismissed. Only while the app's isolate is alive;
+  /// Offered jobs another worker accepted ([JobStatus.assigned]) or the
+  /// requester canceled ([JobStatus.canceled]) (`job-status-change`), so
+  /// their offer can be dismissed. Only while the app's isolate is alive;
   /// the service also removes the offer's notification.
-  static Stream<String> get jobsTaken => FlutterBackgroundService()
-      .on(_evJobTaken)
-      .map((data) => data?['jobId'])
-      .where((id) => id is String)
-      .cast<String>();
+  static Stream<({String jobId, JobStatus status})> get jobStatusChanges => FlutterBackgroundService()
+      .on(_evJobStatusChange)
+      .where((data) => data?['jobId'] is String)
+      .map((data) => (jobId: data!['jobId'] as String, status: JobStatus.fromWire(data['status'])));
 
   /// The job this worker accepted (from the job-offer notification) and
   /// hasn't completed, as the server sent it (`_id`, `sourceId`,
@@ -601,8 +602,8 @@ Future<void> _startSession(ServiceInstance service, WorkerConfiguration config) 
       service.invoke(_evServiceAlert, alert);
       unawaited(_showOffer(alert, config.venueName));
     },
-    onJobTaken: (id) {
-      service.invoke(_evJobTaken, {'jobId': id});
+    onJobStatusChange: (id, status) {
+      service.invoke(_evJobStatusChange, {'jobId': id, 'status': status.wire});
       unawaited(_notifications?.dismiss(id));
     },
     onLocation: (location) {

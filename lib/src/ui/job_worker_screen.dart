@@ -69,7 +69,7 @@ class _JobWorkerScreenState extends State<JobWorkerScreen> with WidgetsBindingOb
   StreamSubscription<Map<String, dynamic>>? _alerts;
   StreamSubscription<Map<String, dynamic>?>? _activeJobs;
   StreamSubscription<Map<String, dynamic>>? _cancellations;
-  StreamSubscription<String>? _taken;
+  StreamSubscription<({String jobId, JobStatus status})>? _statusChanges;
   StreamSubscription<void>? _authExpired;
 
   String get _venueName => _venue.text.trim();
@@ -87,7 +87,7 @@ class _JobWorkerScreenState extends State<JobWorkerScreen> with WidgetsBindingOb
       });
     });
     _cancellations = JobServiceWorker.jobCancellations.listen(_onCanceled);
-    _taken = JobServiceWorker.jobsTaken.listen(_onTaken);
+    _statusChanges = JobServiceWorker.jobStatusChanges.listen(_onStatusChange);
     _authExpired = DataRepository.instance.authExpired.listen((_) {
       if (mounted) setState(() {});
     });
@@ -166,15 +166,19 @@ class _JobWorkerScreenState extends State<JobWorkerScreen> with WidgetsBindingOb
     _showQueue = false;
   }
 
-  /// Another worker accepted job [id]: it leaves the queue, and the next
-  /// offer shows if it was on screen.
-  void _onTaken(String id) {
-    if (!mounted) return;
+  /// An offered job was accepted by another worker or canceled: it leaves
+  /// the queue, and the next offer shows if it was on screen.
+  void _onStatusChange(({String jobId, JobStatus status}) change) {
+    if (!mounted || change.status == JobStatus.requested) return;
     late final bool shown;
-    setState(() => shown = _dropOffer(id));
+    setState(() => shown = _dropOffer(change.jobId));
     if (!shown) return;
-    ScaffoldMessenger.maybeOf(context)
-        ?.showSnackBar(const SnackBar(content: Text('Another porter accepted this job.')));
+    final message = switch (change.status) {
+      JobStatus.assigned => 'Another porter accepted this job.',
+      JobStatus.canceled => 'The requester canceled this job.',
+      _ => 'This job is no longer available.',
+    };
+    ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(content: Text(message)));
   }
 
   /// The requester canceled the job this worker holds: back to home, and
@@ -218,7 +222,7 @@ class _JobWorkerScreenState extends State<JobWorkerScreen> with WidgetsBindingOb
     _alerts?.cancel();
     _activeJobs?.cancel();
     _cancellations?.cancel();
-    _taken?.cancel();
+    _statusChanges?.cancel();
     _authExpired?.cancel();
     _venue.dispose();
     super.dispose();

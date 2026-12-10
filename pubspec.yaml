@@ -31,6 +31,8 @@ dependencies:
   hive_flutter: ^1.1.0
   path_provider: ^2.1.2
   flutter_local_notifications: ^21.0.0
+  # Reconnect the socket as soon as the network comes back (see WorkerSession).
+  connectivity_plus: ^7.3.1
 
   # ActiveJobMap. maplibre_gl is only a dev dependency of unified_map_view,
   # so the map provider's package comes from here.

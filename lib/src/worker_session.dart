@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:data_repository/data_repository.dart';
 import 'package:flutter/foundation.dart';
 import 'package:localization_engine/localization_engine.dart';
@@ -24,7 +25,7 @@ import 'worker_configuration.dart';
 /// Runs in the foreground-service isolate (see `jobServiceWorkerOnStart`).
 /// `DataRepository.init` must have completed there, with a signed-in user.
 class WorkerSession {
-  WorkerSession(this.config, {this.onServiceAlert, this.onJobCanceled, this.onJobTaken, this.onLocation});
+  WorkerSession(this.config, {this.onServiceAlert, this.onJobCanceled, this.onJobStatusChange, this.onLocation});
 
   final WorkerConfiguration config;
 
@@ -35,9 +36,9 @@ class WorkerSession {
   /// the server sent it (`requestedBy` filled in).
   final void Function(String jobId, Map<String, dynamic> job)? onJobCanceled;
 
-  /// Another worker accepted a job offered to this one
-  /// (`job-already-assigned-<userId>`): its id.
-  final void Function(String jobId)? onJobTaken;
+  /// A job offered to this one was accepted by another worker or canceled
+  /// by the requester (`job-status-change-<userId>`): its id and new status.
+  final void Function(String jobId, JobStatus status)? onJobStatusChange;
 
   /// Called with every engine location that has a beacon or GPS fix, while
   /// scanning runs (for a job or a "Send location").
@@ -61,6 +62,8 @@ class WorkerSession {
   LocalizationEngine? _engine;
   StreamSubscription<dynamic>? _engineSub;
   Timer? _retry;
+  Timer? _networkDebounce;
+  List<ConnectivityResult>? _network;
   bool _stopped = false;
   bool _signedOut = false;
 
@@ -95,12 +98,13 @@ class WorkerSession {
 
     _subs
       ..add(porter.socket.states.listen(_onSocketState))
+      ..add(Connectivity().onConnectivityChanged.listen(_onNetwork, onError: (Object e) => _log('network watch failed: $e')))
       ..add(porter.socket.events(PorterEvents.locationAsked(config.venueName)).listen(_onLocationAsked))
       ..add(porter.worker.serviceAlerts.listen(_onServiceAlert))
       ..add(porter.worker.jobCanceled.listen(_onJobCanceled))
-      ..add(porter.worker.jobsTaken.listen((id) {
-        _log('job $id taken by another worker');
-        onJobTaken?.call(id);
+      ..add(porter.worker.jobStatusChanges.listen((c) {
+        _log('offered job ${c.jobId} is now ${c.status.wire}');
+        onJobStatusChange?.call(c.jobId, c.status);
       }))
       ..add(repo.authExpired.listen((_) {
         // A refused refresh can be the app having refreshed first; then the
@@ -138,6 +142,23 @@ class WorkerSession {
   void _onSocketState(PorterConnectionState s) {
     if (s.status != PorterConnectionStatus.connecting) _log('socket ${s.status.name}${s.message == null ? '' : ': ${s.message}'}');
     if (s.status == PorterConnectionStatus.error) _scheduleRetry();
+  }
+
+  /// A new network (back online, or Wi-Fi <-> mobile) leaves the old
+  /// connection dead, but neither side notices for ~45 s of missed pings.
+  /// The server stops resending once it drops the old socket, so a message
+  /// sent meanwhile (`job-canceled`) is lost unless a new socket has joined
+  /// the user's room by then: reconnect now instead.
+  void _onNetwork(List<ConnectivityResult> now) {
+    final before = _network;
+    _network = now;
+    // Android reports a switch as a burst of changes; only the last counts.
+    _networkDebounce?.cancel();
+    if (!shouldReconnectOnNetworkChange(before, now)) return;
+    _networkDebounce = Timer(const Duration(seconds: 1), () {
+      _log('network changed (${now.map((r) => r.name).join('+')}); reconnecting');
+      unawaited(_connect());
+    });
   }
 
   // --- Scanning -------------------------------------------------------------
@@ -334,6 +355,7 @@ class WorkerSession {
     _retry?.cancel();
     _askBeaconTimer?.cancel();
     _askGiveUpTimer?.cancel();
+    _networkDebounce?.cancel();
     _asking = false;
     for (final s in _subs) {
       await s.cancel();
@@ -346,6 +368,13 @@ class WorkerSession {
     _log('offline: session stopped ($_asked asked, $_posted posted, $_tracked tracked)');
   }
 }
+
+/// Whether a change of network from [before] to [now] needs a fresh socket:
+/// any change while online. The first report ([before] null) is the network
+/// the session started on.
+@visibleForTesting
+bool shouldReconnectOnNetworkChange(List<ConnectivityResult>? before, List<ConnectivityResult> now) =>
+    before != null && !now.contains(ConnectivityResult.none) && !listEquals(before, now);
 
 /// The tracking payload for one engine location, in the shape
 /// localization_engine's own tracker sends and the backend's
