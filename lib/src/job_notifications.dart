@@ -8,9 +8,9 @@ import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'job_place.dart';
 import 'ui/job_places.dart' show jobId, jobTypeLabel;
 
-/// What the worker tapped on a job offer. [ignore] calls no API: the offer
-/// is only dismissed on this phone, and the server still sees it as
-/// unanswered.
+/// What the worker tapped on a job offer. [ignore] dismisses the offer and
+/// tells the server (`/worker/ignore-job-request`), which logs it in the
+/// job's timeline; the job stays open for other workers.
 enum JobAnswer { accept, ignore }
 
 /// Heads-up notifications for job offers, with Accept / Ignore buttons, and

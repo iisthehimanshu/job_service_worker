@@ -69,6 +69,10 @@ const _evAnswerJob = 'job_service_worker.answerJob';
 /// Service → app: `{jobId, answer, success, message}`.
 const _evJobAnswered = 'job_service_worker.jobAnswered';
 
+/// App → service: `{jobId}`, remove an offer's notification without
+/// answering it.
+const _evDismissOffer = 'job_service_worker.dismissOffer';
+
 /// How long the service gets to report [_evStarted]. Its boot (engine,
 /// plugins, Hive, Data_Repository) takes about a second.
 const _startTimeout = Duration(seconds: 15);
@@ -210,8 +214,9 @@ class JobServiceWorker {
   /// accept the service starts sharing the worker's location and
   /// [activeJobChanges] reports the job.
   ///
-  /// [JobAnswer.ignore] calls no API and always succeeds: it only removes
-  /// the offer's notification.
+  /// [JobAnswer.ignore] returns at once and always succeeds: the service
+  /// removes the offer's notification and tells the server in the
+  /// background (a refusal is only logged).
   static Future<PorterJobResult> answerJob(String jobId, JobAnswer answer) async {
     final service = FlutterBackgroundService();
     final running = await service.isRunning();
@@ -234,6 +239,13 @@ class JobServiceWorker {
     } on TimeoutException {
       return PorterJobResult.failure('No answer from the location service; try again');
     }
+  }
+
+  /// Removes the offer [jobId]'s notification without answering it, e.g.
+  /// for the other queued offers once one is accepted.
+  static Future<void> dismissOffer(String jobId) async {
+    final service = FlutterBackgroundService();
+    if (await service.isRunning()) service.invoke(_evDismissOffer, {'jobId': jobId});
   }
 
   /// Changes to [activeJob] made by the service while the app's isolate is
@@ -533,6 +545,11 @@ Future<void> jobServiceWorkerOnStart(ServiceInstance service) async {
     });
   });
 
+  service.on(_evDismissOffer).listen((data) {
+    final jobId = data?['jobId'];
+    if (jobId is String) unawaited(_notifications?.dismiss(jobId));
+  });
+
   service.on(_evRestart).listen((_) async {
     final next = await _readConfig();
     if (next == null) return;
@@ -634,12 +651,14 @@ Future<void> _startSession(ServiceInstance service, WorkerConfiguration config) 
 }
 
 /// A tap on Accept / Ignore in a job-offer notification, or the same from
-/// the app. Ignore calls no API and shows nothing: the offer just goes away.
+/// the app. Ignore shows nothing: the offer goes away and the server is
+/// told.
 Future<PorterJobResult> _answerJob(String jobId, JobAnswer answer) async {
   if (answer == JobAnswer.ignore) {
-    _log('job $jobId ignored');
     await _notifications?.dismiss(jobId);
-    return const PorterJobResult(success: true, message: 'Ignored');
+    final result = await DataRepository.instance.porter.worker.ignoreJob(jobId);
+    _log('job $jobId ignored${result.success ? '' : '; server refused: ${result.message}'}');
+    return result;
   }
   final session = _session;
   if (session == null) return const PorterJobResult.failure('You are offline');

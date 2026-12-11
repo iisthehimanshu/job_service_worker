@@ -305,7 +305,8 @@ class WorkerSession {
     onJobCanceled?.call(id, update.job.raw);
   }
 
-  /// Accepts [jobId], or ignores it (no API call). On a successful accept,
+  /// Accepts [jobId]; [JobAnswer.ignore] only logs (the service tells the
+  /// server, see `_answerJob`). On a successful accept,
   /// scanning starts (or keeps running) and every position goes out on
   /// `send-tracking`.
   Future<PorterJobResult> answerJob(String jobId, JobAnswer answer) async {

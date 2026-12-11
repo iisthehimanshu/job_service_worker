@@ -160,7 +160,7 @@ class _JobWorkerScreenState extends State<JobWorkerScreen> with WidgetsBindingOb
     final held = _activeJob == null ? null : jobId(_activeJob!);
     for (final o in _offers) {
       final id = jobId(o);
-      if (id != null && id != held) unawaited(JobServiceWorker.answerJob(id, JobAnswer.ignore));
+      if (id != null && id != held) unawaited(JobServiceWorker.dismissOffer(id));
     }
     _offers.clear();
     _showQueue = false;

@@ -14,7 +14,7 @@ const _maps = DataConfig(
 );
 
 Future<void> main() async {
-  await JobServiceWorker.init(_maps);
+  await JobServiceWorker.init(_dev);
   runApp(const MaterialApp(
     title: 'Job Worker',
     home: JobWorkerScreen(
